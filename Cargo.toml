@@ -1,0 +1,38 @@
+[package]
+name = "agy-island"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GPUI Kit Dynamic Island & tray quota monitor for Windows CLI and WSL CLI Google Antigravity."
+
+[dependencies]
+gpui-kit = "=0.13.0"
+tray-icon = "0.27"
+muda = "0.22"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+dirs = "6"
+winreg = "0.55"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+panic = "abort"
+strip = true
