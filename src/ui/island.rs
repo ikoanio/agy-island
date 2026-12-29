@@ -17,10 +17,11 @@ use crate::{
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use gpui_kit::{
     canvas, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, quad, radians,
-    svg, transparent_black, BorderStyle, Bounds, BoxShadow, Context, Corners, CursorStyle, Div,
-    Edges, FontWeight, Hsla, InteractiveElement, LineCap, LineJoin, MouseButton, MouseMoveEvent,
-    ObjectFit, PathBuilder, PathStyle, Pixels, Render, Rgba, ScrollDelta, SpringConfig,
-    SpringState, Stateful, StrokeOptions, StyledImage, Transformation, Window,
+    svg, transparent_black, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners,
+    CursorStyle, DecorationRun, DevicePixels, Div, DynamicTexture, Edges, Font, FontWeight, Hsla,
+    InteractiveElement, LineCap, LineJoin, LineLayout, MouseButton, MouseMoveEvent, ObjectFit,
+    PathBuilder, PathStyle, Pixels, Render, Rgba, ScrollDelta, SharedString, SpringConfig,
+    SpringState, Stateful, StrokeOptions, StyledImage, TextAlign, TextRun, Transformation, Window,
 };
 use std::{
     cell::Cell,
@@ -50,11 +51,19 @@ const SPRING_LEAD_COLLAPSE: SpringConfig = SpringConfig::new(620.0, 49.8, 1.0);
 const SPRING_FOLLOW_COLLAPSE: SpringConfig = SpringConfig::new(500.0, 44.7, 1.0);
 const SPRING_EPSILON: f32 = 0.0015;
 
-// Music lyric motion springs (Atelier MUSIC_DESIGN_SPEC §4.1).
-const SPRING_LYRIC_Y: SpringConfig = SpringConfig::new(280.0, 29.0, 1.0);
-const SPRING_LYRIC_FOCUS: SpringConfig = SpringConfig::new(340.0, 34.0, 1.0);
-const SPRING_PILL_LYRIC: SpringConfig = SpringConfig::new(420.0, 41.0, 1.0);
+// Music lyric motion springs (soft, fluid critically-damped glide).
+const SPRING_LYRIC_Y: SpringConfig = SpringConfig::new(180.0, 26.8, 1.0);
+const SPRING_LYRIC_FOCUS: SpringConfig = SpringConfig::new(220.0, 29.6, 1.0);
+const SPRING_PILL_LYRIC: SpringConfig = SpringConfig::new(210.0, 29.0, 1.0);
 const LYRIC_SPRING_EPSILON: f32 = 0.002;
+
+struct CachedLyricLayout {
+    key_text: String,
+    font_sz_q: u32,
+    weight_q: u32,
+    layout: Arc<LineLayout>,
+    byte_len: usize,
+}
 
 pub struct LaunchOptions {
     pub start_expanded: bool,
@@ -113,8 +122,24 @@ pub struct IslandView {
     spring_lyric_focus: SpringState,
     spring_pill_lyric: SpringState,
     lyric_anim_at: Option<Instant>,
+    pill_lyric_scroll_x: f32,
+    pill_lyric_max_scroll: f32,
+    pill_lyric_vp_w: Rc<Cell<f32>>,
+    pill_scroll_at: Option<Instant>,
+    pill_lyric_layout: Option<CachedLyricLayout>,
+    exp_lyric_layout: Option<CachedLyricLayout>,
+    last_sweep_pos_ms: u64,
+    pill_sweep_line: Option<usize>,
+    pill_sweep_x: f32,
+    exp_sweep_line: Option<usize>,
+    exp_sweep_x: f32,
     cover_spin_rad: f32,
     cover_spin_at: Option<Instant>,
+    cover_dyn_tex: Option<DynamicTexture>,
+    cover_dyn_size: u32,
+    cover_bgra_buf: Vec<u8>,
+    cover_rotated_id: u64,
+    cover_rotated_angle: f32,
     music_accent_rgb: Option<[f32; 3]>,
     media_progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     aria2: Aria2Handle,
@@ -222,8 +247,24 @@ impl IslandView {
                 velocity: 0.0,
             },
             lyric_anim_at: None,
+            pill_lyric_scroll_x: 0.0,
+            pill_lyric_max_scroll: 0.0,
+            pill_lyric_vp_w: Rc::new(Cell::new(0.0)),
+            pill_scroll_at: None,
+            pill_lyric_layout: None,
+            exp_lyric_layout: None,
+            last_sweep_pos_ms: 0,
+            pill_sweep_line: None,
+            pill_sweep_x: 0.0,
+            exp_sweep_line: None,
+            exp_sweep_x: 0.0,
             cover_spin_rad: 0.0,
             cover_spin_at: None,
+            cover_dyn_tex: None,
+            cover_dyn_size: 0,
+            cover_bgra_buf: Vec::new(),
+            cover_rotated_id: 0,
+            cover_rotated_angle: -1.0,
             music_accent_rgb: None,
             media_progress_bounds: Rc::new(Cell::new(None)),
             aria2: aria2_handle,
@@ -285,6 +326,9 @@ impl IslandView {
             persisted.music_lyrics_enabled = self.config.music_lyrics_enabled;
             persisted.music_glow_enabled = self.config.music_glow_enabled;
             persisted.music_pause_hide_secs = self.config.music_pause_hide_secs;
+            persisted.music_lyric_offset_ms = self.config.music_lyric_offset_ms;
+            persisted.music_track_offsets = self.config.music_track_offsets.clone();
+            persisted.music_lyrics_api_url = self.config.music_lyrics_api_url.clone();
             persisted.aria2_enabled = self.config.aria2_enabled;
             persisted.aria2_rpc_url = self.config.aria2_rpc_url.clone();
             persisted.aria2_rpc_secret = self.config.aria2_rpc_secret.clone();
@@ -836,6 +880,7 @@ impl IslandView {
 
         // 50 ms authoritative Win32 hover state machine + (every 1 s)
         // fullscreen avoidance, countdown, and periodic auto-refresh.
+        // Active music playback schedules native VSync `window.request_animation_frame()` in `render()`.
         cx.spawn(async move |this, cx| {
             let mut tick: u32 = 0;
             loop {
@@ -1033,6 +1078,15 @@ impl IslandView {
             self.lyrics_track_id.clear();
             self.lyrics_data = LyricsData::NotFound;
             self.lyrics_loading = false;
+            self.pill_lyric_layout = None;
+            self.exp_lyric_layout = None;
+            self.pill_lyric_max_scroll = 0.0;
+            self.pill_lyric_scroll_x = 0.0;
+            self.last_sweep_pos_ms = 0;
+            self.pill_sweep_line = None;
+            self.pill_sweep_x = 0.0;
+            self.exp_sweep_line = None;
+            self.exp_sweep_x = 0.0;
         }
 
         self.media_snap = snap;
@@ -1047,6 +1101,15 @@ impl IslandView {
             if !track_id.is_empty() && track_id != self.lyrics_track_id {
                 self.lyrics_track_id = track_id;
                 self.lyrics_data = LyricsData::NotFound;
+                self.pill_lyric_layout = None;
+                self.exp_lyric_layout = None;
+                self.pill_lyric_max_scroll = 0.0;
+                self.pill_lyric_scroll_x = 0.0;
+                self.last_sweep_pos_ms = 0;
+                self.pill_sweep_line = None;
+                self.pill_sweep_x = 0.0;
+                self.exp_sweep_line = None;
+                self.exp_sweep_x = 0.0;
                 self.cover_spin_rad = 0.0;
                 self.cover_spin_at = None;
                 if self.config.music_lyrics_enabled {
@@ -1057,10 +1120,7 @@ impl IslandView {
             }
         }
 
-        let is_showing_playing = self.music_active
-            && self.active_tab == IslandTab::Music
-            && self.media_snap.status == PlaybackStatus::Playing;
-        if rev_changed || was_active != self.music_active || prev_tab != self.active_tab || is_showing_playing {
+        if rev_changed || was_active != self.music_active || prev_tab != self.active_tab {
             cx.notify();
         }
     }
@@ -1071,6 +1131,7 @@ impl IslandView {
         };
         let duration_ms = self.media_snap.duration_ms;
         let proxy_url = self.config.resolve_proxy();
+        let api_base_url = self.config.music_lyrics_api_url.clone();
         self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
         let gen = self.lyrics_gen;
         self.lyrics_loading = true;
@@ -1084,6 +1145,7 @@ impl IslandView {
                         &track.album,
                         duration_ms,
                         proxy_url.as_deref(),
+                        api_base_url.as_deref(),
                     )
                 })
                 .await;
@@ -1091,6 +1153,8 @@ impl IslandView {
                 if view.lyrics_gen == gen {
                     view.lyrics_loading = false;
                     view.lyrics_data = data;
+                    view.pill_lyric_layout = None;
+                    view.exp_lyric_layout = None;
                     cx.notify();
                 }
             });
@@ -1167,15 +1231,328 @@ impl IslandView {
         }
     }
 
-    fn pick_pill_cover(&self) -> Option<Arc<gpui_kit::Image>> {
-        if let Some(frames) = self.media_snap.cover_frames.as_ref() {
-            if !frames.is_empty() {
-                let frac = (self.cover_spin_rad / std::f32::consts::TAU).rem_euclid(1.0);
-                let idx = (frac * frames.len() as f32) as usize % frames.len();
-                return Some(frames[idx].clone());
+    fn sync_rotated_cover(&mut self, window: &mut Window) {
+        let Some(base) = self.media_snap.cover_base.as_ref() else {
+            if let Some(old) = self.cover_dyn_tex.take() {
+                window.remove_dynamic_texture(old);
+            }
+            self.cover_dyn_size = 0;
+            self.cover_rotated_id = 0;
+            self.cover_rotated_angle = -1.0;
+            return;
+        };
+        let cover_id = self.media_snap.cover_id;
+        let sz = base.size();
+        let same_cover = self.cover_rotated_id == cover_id
+            && self.cover_dyn_tex.is_some()
+            && self.cover_dyn_size == sz;
+        if same_cover && self.target_expanded && !self.animating {
+            return;
+        }
+        let angle_delta = (self.cover_spin_rad - self.cover_rotated_angle).abs();
+        if same_cover && angle_delta < 0.0020 {
+            return;
+        }
+        if !base.render_rotated_into(self.cover_spin_rad, &mut self.cover_bgra_buf) {
+            return;
+        }
+        let tex_size = gpui_kit::size(DevicePixels(sz as i32), DevicePixels(sz as i32));
+        let stride = sz * 4;
+        if self.cover_dyn_tex.is_none() || self.cover_dyn_size != sz {
+            if let Some(old) = self.cover_dyn_tex.take() {
+                window.remove_dynamic_texture(old);
+            }
+            if let Ok(tex) = window.create_dynamic_texture(tex_size, &self.cover_bgra_buf, stride) {
+                self.cover_dyn_tex = Some(tex);
+                self.cover_dyn_size = sz;
+                self.cover_rotated_id = cover_id;
+                self.cover_rotated_angle = self.cover_spin_rad;
+            }
+        } else if let Some(tex) = self.cover_dyn_tex {
+            let full_bounds = Bounds {
+                origin: point(DevicePixels(0), DevicePixels(0)),
+                size: tex_size,
+            };
+            if window
+                .update_dynamic_texture(tex, full_bounds, &self.cover_bgra_buf, stride)
+                .is_ok()
+            {
+                self.cover_rotated_id = cover_id;
+                self.cover_rotated_angle = self.cover_spin_rad;
             }
         }
-        self.media_snap.cover.clone()
+    }
+
+    fn sync_lyric_layouts(
+        &mut self,
+        window: &mut Window,
+        t: &IslandTheme,
+        now: Instant,
+        ui_scale: f32,
+    ) {
+        if !self.music_active || !self.config.music_lyrics_enabled {
+            self.pill_lyric_max_scroll = 0.0;
+            self.pill_lyric_scroll_x = 0.0;
+            self.pill_scroll_at = None;
+            self.last_sweep_pos_ms = 0;
+            self.pill_sweep_line = None;
+            self.pill_sweep_x = 0.0;
+            self.exp_sweep_line = None;
+            self.exp_sweep_x = 0.0;
+            return;
+        }
+        let pos_ms = self.lyric_pos_ms(self.media_snap.current_position_ms(now));
+        let backward_seek = pos_ms.saturating_add(2_000) < self.last_sweep_pos_ms;
+        self.last_sweep_pos_ms = pos_ms;
+        let dur_ms = self.media_snap.duration_ms;
+        let singing_idx = self.lyrics_data.active_line_if_singing(pos_ms, dur_ms);
+        let Some(idx) = singing_idx else {
+            self.pill_lyric_max_scroll = 0.0;
+            self.pill_lyric_scroll_x = 0.0;
+            self.pill_scroll_at = None;
+            self.pill_sweep_line = None;
+            self.pill_sweep_x = 0.0;
+            self.exp_sweep_line = None;
+            self.exp_sweep_x = 0.0;
+            return;
+        };
+        let LyricsData::Synced { lines, .. } = &self.lyrics_data else {
+            self.pill_lyric_max_scroll = 0.0;
+            self.pill_lyric_scroll_x = 0.0;
+            self.pill_scroll_at = None;
+            self.pill_sweep_line = None;
+            self.pill_sweep_x = 0.0;
+            self.exp_sweep_line = None;
+            self.exp_sweep_x = 0.0;
+            return;
+        };
+        let line = &lines[idx];
+        let end_ms = self.lyrics_data.line_end_hint(idx, dur_ms);
+        let aligned = line.aligned_text();
+        if aligned.is_empty() {
+            self.pill_lyric_max_scroll = 0.0;
+            self.pill_lyric_scroll_x = 0.0;
+            self.pill_scroll_at = None;
+            self.pill_sweep_line = None;
+            self.pill_sweep_x = 0.0;
+            self.exp_sweep_line = None;
+            self.exp_sweep_x = 0.0;
+            return;
+        }
+
+        let p = self.blend_progress();
+        let is_playing = self.media_snap.status == PlaybackStatus::Playing;
+        if p < 0.38 {
+            let font_sz = 11.0 * ui_scale;
+            let font_sz_q = (font_sz * 4.0).round() as u32;
+            let weight = FontWeight::SEMIBOLD;
+            let weight_q = weight.0.round() as u32;
+            let need_shape = self.pill_lyric_layout.as_ref().is_none_or(|c| {
+                c.key_text != aligned || c.font_sz_q != font_sz_q || c.weight_q != weight_q
+            });
+            if need_shape {
+                let run = TextRun {
+                    len: aligned.len(),
+                    font: Font {
+                        family: t.sans.clone(),
+                        weight,
+                        ..Default::default()
+                    },
+                    color: t.ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout = window.text_system().layout_line(
+                    SharedString::from(aligned.clone()),
+                    px(font_sz),
+                    &[run],
+                    None,
+                );
+                self.pill_lyric_layout = Some(CachedLyricLayout {
+                    byte_len: aligned.len(),
+                    key_text: aligned.clone(),
+                    font_sz_q,
+                    weight_q,
+                    layout,
+                });
+                self.pill_lyric_scroll_x = 0.0;
+                self.pill_sweep_line = None;
+                self.pill_sweep_x = 0.0;
+            }
+            if let Some(ref cached) = self.pill_lyric_layout {
+                let (b0, b1, frac, _crest) = line.sweep_byte_pos(pos_ms, end_ms);
+                let total_w = cached.layout.width.as_f32();
+                let x0 = cached
+                    .layout
+                    .x_for_index(b0.min(cached.byte_len))
+                    .as_f32();
+                let x1 = if b1 >= cached.byte_len {
+                    total_w
+                } else {
+                    cached.layout.x_for_index(b1).as_f32()
+                };
+                let raw_sweep_x = x0 + (x1 - x0) * frac;
+                let sweep_x =
+                    if self.pill_sweep_line == Some(idx) && !backward_seek && is_playing {
+                        raw_sweep_x.max(self.pill_sweep_x)
+                    } else {
+                        self.pill_sweep_line = Some(idx);
+                        raw_sweep_x
+                    };
+                self.pill_sweep_x = sweep_x;
+                let measured_vp = self.pill_lyric_vp_w.get();
+                let dl_extra = if self.downloads_active { 31.5 } else { 0.0 };
+                let viewport_w = if measured_vp > 20.0 {
+                    measured_vp
+                } else {
+                    ((self.pill_w_cur - 122.0 - dl_extra) * ui_scale).max(60.0)
+                };
+                let max_scroll = (total_w - viewport_w).max(0.0);
+                self.pill_lyric_max_scroll = max_scroll;
+                let target_scroll = if max_scroll <= 0.5 {
+                    0.0
+                } else {
+                    (sweep_x - viewport_w * 0.45).clamp(0.0, max_scroll)
+                };
+                let dt = self
+                    .pill_scroll_at
+                    .map_or(1.0 / 144.0, |prev| {
+                        now.saturating_duration_since(prev).as_secs_f32()
+                    })
+                    .clamp(0.0005, 0.05);
+                self.pill_scroll_at = Some(now);
+                let sd = target_scroll - self.pill_lyric_scroll_x;
+                if sd.abs() <= 0.15 {
+                    self.pill_lyric_scroll_x = target_scroll;
+                } else {
+                    let k = 1.0 - (-dt / 0.14).exp();
+                    self.pill_lyric_scroll_x += sd * k;
+                }
+            }
+        }
+
+        if p > 0.20 {
+            let font_sz = 16.5 * ui_scale;
+            let font_sz_q = (font_sz * 4.0).round() as u32;
+            let weight = FontWeight::BOLD;
+            let weight_q = weight.0.round() as u32;
+            let need_shape = self.exp_lyric_layout.as_ref().is_none_or(|c| {
+                c.key_text != aligned || c.font_sz_q != font_sz_q || c.weight_q != weight_q
+            });
+            if need_shape {
+                let run = TextRun {
+                    len: aligned.len(),
+                    font: Font {
+                        family: t.sans.clone(),
+                        weight,
+                        ..Default::default()
+                    },
+                    color: t.ink,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout = window.text_system().layout_line(
+                    SharedString::from(aligned.clone()),
+                    px(font_sz),
+                    &[run],
+                    None,
+                );
+                self.exp_lyric_layout = Some(CachedLyricLayout {
+                    byte_len: aligned.len(),
+                    key_text: aligned,
+                    font_sz_q,
+                    weight_q,
+                    layout,
+                });
+                self.exp_sweep_line = None;
+                self.exp_sweep_x = 0.0;
+            }
+            if let Some(ref cached) = self.exp_lyric_layout {
+                let (b0, b1, frac, _crest) = line.sweep_byte_pos(pos_ms, end_ms);
+                let total_w = cached.layout.width.as_f32();
+                let x0 = cached
+                    .layout
+                    .x_for_index(b0.min(cached.byte_len))
+                    .as_f32();
+                let x1 = if b1 >= cached.byte_len {
+                    total_w
+                } else {
+                    cached.layout.x_for_index(b1).as_f32()
+                };
+                let raw_sweep_x = x0 + (x1 - x0) * frac;
+                let sweep_x =
+                    if self.exp_sweep_line == Some(idx) && !backward_seek && is_playing {
+                        raw_sweep_x.max(self.exp_sweep_x)
+                    } else {
+                        self.exp_sweep_line = Some(idx);
+                        raw_sweep_x
+                    };
+                self.exp_sweep_x = sweep_x;
+            }
+        }
+    }
+
+    fn pick_pill_cover(&self) -> Option<CoverArt> {
+        if let Some(tex) = self.cover_dyn_tex {
+            return Some(CoverArt::Dynamic(tex));
+        }
+        self.media_snap.cover.clone().map(CoverArt::Static)
+    }
+
+    fn static_cover_art(&self) -> Option<CoverArt> {
+        self.media_snap.cover.clone().map(CoverArt::Static)
+    }
+
+    fn current_lyric_offset_key(&self) -> Option<String> {
+        let tr = self.media_snap.track.as_ref()?;
+        let (artist, _) = lyrics::split_artist_album(&tr.artist, &tr.album);
+        let key = format!(
+            "{}|{}",
+            tr.title.trim().to_ascii_lowercase(),
+            artist.trim().to_ascii_lowercase()
+        );
+        if key == "|" { None } else { Some(key) }
+    }
+
+    fn effective_lyric_offset_ms(&self) -> i64 {
+        if let Some(key) = self.current_lyric_offset_key() {
+            if let Some(&v) = self.config.music_track_offsets.get(&key) {
+                return v.clamp(-5_000, 5_000);
+            }
+        }
+        self.config.music_lyric_offset_ms.clamp(-5_000, 5_000)
+    }
+
+    fn lyric_pos_ms(&self, pos_ms: u64) -> u64 {
+        let off = self.effective_lyric_offset_ms();
+        (pos_ms as i64).saturating_add(off).max(0) as u64
+    }
+
+    fn adjust_lyric_offset(&mut self, delta_ms: i64, reset: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.current_lyric_offset_key() else {
+            return;
+        };
+        let next = if reset {
+            0
+        } else {
+            self.effective_lyric_offset_ms()
+                .saturating_add(delta_ms)
+                .clamp(-5_000, 5_000)
+        };
+        if next == 0 {
+            self.config.music_track_offsets.remove(&key);
+        } else {
+            self.config.music_track_offsets.insert(key, next);
+        }
+        self.pill_sweep_line = None;
+        self.pill_sweep_x = 0.0;
+        self.exp_sweep_line = None;
+        self.exp_sweep_x = 0.0;
+        self.last_sweep_pos_ms = 0;
+        self.save_config();
+        cx.notify();
     }
 
     fn advance_music_motion(&mut self, now: Instant, t: &IslandTheme) -> bool {
@@ -1187,8 +1564,8 @@ impl IslandView {
         }
 
         // Smooth vinyl rotation (18s / turn) strictly while Playing; freezes cleanly when Paused.
+        // Driven at native display refresh rate (VSync) via `window.request_animation_frame()` in `render()`.
         let is_playing = self.media_snap.status == PlaybackStatus::Playing;
-        let mut spinning = false;
         if is_playing {
             if let Some(prev) = self.cover_spin_at {
                 let dt = now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.08);
@@ -1197,7 +1574,6 @@ impl IslandView {
                         .rem_euclid(std::f32::consts::TAU);
             }
             self.cover_spin_at = Some(now);
-            spinning = !self.target_expanded;
         } else {
             self.cover_spin_at = None;
         }
@@ -1207,7 +1583,7 @@ impl IslandView {
             .clamp(0.0005, 0.05);
         self.lyric_anim_at = Some(now);
 
-        let pos_ms = self.media_snap.current_position_ms(now);
+        let pos_ms = self.lyric_pos_ms(self.media_snap.current_position_ms(now));
         let current_idx = if self.config.music_lyrics_enabled {
             self.lyrics_data.active_index(pos_ms)
         } else {
@@ -1220,8 +1596,9 @@ impl IslandView {
                 _ => 0.0,
             };
             self.last_lyric_idx = current_idx;
+            self.pill_lyric_scroll_x = 0.0;
             if delta_rows.abs() > 0.01 {
-                self.spring_lyric_y.position = delta_rows * 26.0;
+                self.spring_lyric_y.position = delta_rows * 30.0;
                 self.spring_lyric_focus.position = 0.55;
                 self.spring_pill_lyric.position = if delta_rows >= 0.0 { 1.0 } else { -1.0 };
             }
@@ -1279,7 +1656,7 @@ impl IslandView {
         if !active {
             self.lyric_anim_at = None;
         }
-        active || spinning
+        active
     }
 
     fn switch_to_tab(&mut self, tab: IslandTab, cx: &mut Context<Self>) {
@@ -1565,7 +1942,7 @@ impl IslandView {
             let accent = self.resolve_music_accent(t);
             let is_playing = self.media_snap.status == PlaybackStatus::Playing;
             let mini_art = render_circular_cover_with_ring(
-                self.media_snap.cover.clone(),
+                self.pick_pill_cover(),
                 28.0,
                 20.0,
                 1.8,
@@ -1905,6 +2282,7 @@ impl IslandView {
         let s = |v: f32| px(v * ui_scale);
         let now = Instant::now();
         let pos_ms = self.media_snap.current_position_ms(now);
+        let lpos_ms = self.lyric_pos_ms(pos_ms);
         let dur_ms = self.media_snap.duration_ms;
         let is_playing = self.media_snap.status == PlaybackStatus::Playing;
         let accent = self.resolve_music_accent(t);
@@ -1926,14 +2304,15 @@ impl IslandView {
             .as_ref()
             .map(|tr| tr.artist.as_str())
             .unwrap_or("");
-        let (active_lyric, sheen_progress) = if self.config.music_lyrics_enabled {
-            match self.lyrics_data.active_line_window(pos_ms, dur_ms) {
-                Some((_idx, p_line)) => (self.lyrics_data.active_line_text(pos_ms), p_line),
-                None => (None, track_progress),
-            }
+        let singing_idx = if self.config.music_lyrics_enabled {
+            self.lyrics_data.active_line_if_singing(lpos_ms, dur_ms)
         } else {
-            (None, track_progress)
+            None
         };
+        let active_lyric = singing_idx.and_then(|idx| match &self.lyrics_data {
+            LyricsData::Synced { lines, .. } => lines.get(idx).map(|l| l.text.as_str()),
+            _ => None,
+        });
         let top_line = active_lyric.unwrap_or(title).to_string();
         let sub_line = if !is_playing {
             if artist.is_empty() {
@@ -2022,29 +2401,95 @@ impl IslandView {
                 cx.listener(|view, _, _, cx| view.begin_drag_or_click(true, cx)),
             );
 
-        // Per-character / per-word glowing tokens for the horizontal pill active lyric.
-        let pill_glow_tokens = if self.config.music_lyrics_enabled {
-            self.lyrics_data.active_index(pos_ms).and_then(|idx| {
-                let LyricsData::Synced { lines, .. } = &self.lyrics_data else {
-                    return None;
-                };
-                let end_ms = self.lyrics_data.line_end_hint(idx, dur_ms);
-                let toks = lines[idx].glow_tokens(pos_ms, end_ms);
-                if toks.is_empty() {
-                    None
+        // Cached `LineLayout` pixel-smooth karaoke sweep with soft left/right edge feathers.
+        let pill_top_el = if let (Some(idx), Some(cached)) = (singing_idx, self.pill_lyric_layout.as_ref()) {
+            let LyricsData::Synced { lines, .. } = &self.lyrics_data else {
+                unreachable!()
+            };
+            let line = &lines[idx];
+            let end_ms = self.lyrics_data.line_end_hint(idx, dur_ms);
+            let (b0, b1, frac, crest) = line.sweep_byte_pos(lpos_ms, end_ms);
+            let sweep_x = if self.pill_sweep_line == Some(idx) {
+                self.pill_sweep_x
+            } else {
+                let total_w = cached.layout.width.as_f32();
+                let x0 = cached.layout.x_for_index(b0.min(cached.byte_len)).as_f32();
+                let x1 = if b1 >= cached.byte_len {
+                    total_w
                 } else {
-                    Some(toks)
-                }
-            })
-        } else {
-            None
-        };
-        let _ = sheen_progress;
-
-        let pill_top_el = if let Some(tokens) = pill_glow_tokens {
-            render_glowing_pill_lyric(tokens, accent, glow, ui_scale, t)
+                    cached.layout.x_for_index(b1).as_f32()
+                };
+                x0 + (x1 - x0) * frac
+            };
+            let dim_color = t.ink_muted.opacity(if t.is_dark { 0.42 } else { 0.46 });
+            let sung_color = t.ink;
+            let peak_color = if t.is_dark {
+                lerp_hsla(
+                    Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 },
+                    accent,
+                    0.32,
+                )
+            } else {
+                accent
+            };
+            let scroll_x = self.pill_lyric_scroll_x;
+            let max_scroll = self.pill_lyric_max_scroll;
+            let mut vp = div()
+                .relative()
+                .w_full()
+                .h(s(14.5))
+                .overflow_hidden()
+                .child(render_karaoke_line_canvas(
+                    cached.layout.clone(),
+                    cached.byte_len,
+                    sweep_x,
+                    crest,
+                    scroll_x,
+                    false,
+                    14.5 * ui_scale,
+                    dim_color,
+                    sung_color,
+                    peak_color,
+                    accent,
+                    glow,
+                    ui_scale,
+                    t.is_dark,
+                    Some(self.pill_lyric_vp_w.clone()),
+                ));
+            if scroll_x > 1.0 {
+                vp = vp.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(s(14.0))
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(t.island_bg, 0.0),
+                            linear_color_stop(t.island_bg.opacity(0.0), 1.0),
+                        )),
+                );
+            }
+            if scroll_x + 1.0 < max_scroll {
+                vp = vp.child(
+                    div()
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(s(14.0))
+                        .bg(linear_gradient(
+                            270.0,
+                            linear_color_stop(t.island_bg, 0.0),
+                            linear_color_stop(t.island_bg.opacity(0.0), 1.0),
+                        )),
+                );
+            }
+            vp
         } else {
             div()
+                .h(s(14.5))
                 .text_size(s(11.0))
                 .line_height(s(14.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2153,7 +2598,7 @@ impl IslandView {
             let accent = self.resolve_music_accent(t);
             let is_playing = self.media_snap.status == PlaybackStatus::Playing;
             let mini_cover = render_circular_cover_only(
-                self.media_snap.cover.clone(),
+                self.pick_pill_cover(),
                 16.0,
                 8.0,
                 is_playing,
@@ -3070,7 +3515,7 @@ impl IslandView {
         };
 
         let cover = render_circular_cover_with_ring(
-            self.media_snap.cover.clone(),
+            self.static_cover_art(),
             114.0,
             94.0,
             3.0,
@@ -3482,10 +3927,88 @@ impl IslandView {
                         .text_color(t.ink_dim)
                         .child(src),
                 )
+            })
+            .child({
+                let off_ms = self.effective_lyric_offset_ms();
+                let off_label = if off_ms == 0 {
+                    "0.0s".to_string()
+                } else {
+                    format!("{:+.1}s", off_ms as f32 / 1000.0)
+                };
+                let off_active = off_ms != 0;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(s(1.5))
+                    .p(s(1.0))
+                    .rounded(s(5.0))
+                    .bg(t.surface_subtle)
+                    .border_1()
+                    .border_color(t.badge_border)
+                    .child(
+                        div()
+                            .id("btn-lyric-off-minus")
+                            .px(s(4.0))
+                            .py(s(0.5))
+                            .rounded(s(3.5))
+                            .font(t.mono.clone())
+                            .text_size(s(9.0))
+                            .text_color(t.ink_muted)
+                            .cursor_pointer()
+                            .hover(|st| st.bg(t.hover_bg).text_color(t.ink))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.adjust_lyric_offset(-100, false, cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-lyric-off-reset")
+                            .px(s(3.5))
+                            .py(s(0.5))
+                            .rounded(s(3.5))
+                            .font(t.mono.clone())
+                            .text_size(s(8.5))
+                            .text_color(if off_active { accent } else { t.ink_dim })
+                            .cursor_pointer()
+                            .hover(|st| st.bg(t.hover_bg).text_color(t.ink))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.adjust_lyric_offset(0, true, cx);
+                            }))
+                            .child(off_label),
+                    )
+                    .child(
+                        div()
+                            .id("btn-lyric-off-plus")
+                            .px(s(4.0))
+                            .py(s(0.5))
+                            .rounded(s(3.5))
+                            .font(t.mono.clone())
+                            .text_size(s(9.0))
+                            .text_color(t.ink_muted)
+                            .cursor_pointer()
+                            .hover(|st| st.bg(t.hover_bg).text_color(t.ink))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.adjust_lyric_offset(100, false, cx);
+                            }))
+                            .child("+"),
+                    )
             });
 
-        let lyrics_content =
-            self.render_lyrics_lines(pos_ms, dur_ms, can_seek, accent, glow, breathe_lyric, ui_scale, t, cx);
+        let lyrics_content = self.render_lyrics_lines(
+            self.lyric_pos_ms(pos_ms),
+            dur_ms,
+            can_seek,
+            accent,
+            glow,
+            breathe_lyric,
+            ui_scale,
+            t,
+            cx,
+        );
 
         let lyrics_card = div()
             .relative()
@@ -3579,6 +4102,8 @@ impl IslandView {
                 if lines.is_empty() {
                     return empty_lyrics_hint("icons/music.svg", "暂无歌词", ui_scale, t);
                 }
+                let is_intro = pos_ms < lines[0].time_ms;
+                let singing_now = self.lyrics_data.active_line_if_singing(pos_ms, dur_ms);
                 let (active, _line_progress) = self
                     .lyrics_data
                     .active_line_window(pos_ms, dur_ms)
@@ -3605,6 +4130,9 @@ impl IslandView {
                     let line = &lines[idx];
                     let dist = offset.abs();
                     let (font_sz, lh, color, weight) = match dist {
+                        0 if is_intro || singing_now.is_none() => {
+                            (13.5, 20.0, t.ink_secondary.opacity(0.68), FontWeight::MEDIUM)
+                        }
                         0 => (16.5, 24.0, t.ink, FontWeight::BOLD),
                         1 => (12.5, 18.0, t.ink_secondary.opacity(0.76), FontWeight::MEDIUM),
                         2 => (11.5, 16.0, t.ink_muted.opacity(0.52), FontWeight::NORMAL),
@@ -3612,23 +4140,77 @@ impl IslandView {
                     };
                     let target_ms = line.time_ms;
 
-                    let mut row = if dist == 0 {
-                        // Pure typography per-character / per-word glowing active lyric line
-                        // (prefers true NetEase `yrc` word timings, falls back to weighted char split).
+                    let mut row = if dist == 0 && !is_intro && singing_now == Some(idx) {
                         let line_end = self.lyrics_data.line_end_hint(idx, dur_ms);
-                        let tokens = line.glow_tokens(pos_ms, line_end);
-                        render_glowing_lyric_line(
-                            idx,
-                            tokens,
-                            font_sz,
-                            lh,
-                            accent,
-                            glow,
-                            breathe,
-                            focus_alpha,
-                            ui_scale,
-                            t,
-                        )
+                        let aligned = line.aligned_text();
+                        if let Some(cached) = self
+                            .exp_lyric_layout
+                            .as_ref()
+                            .filter(|c| c.key_text == aligned && c.layout.width.as_f32() <= 352.0 * ui_scale)
+                        {
+                            let (b0, b1, frac, crest) = line.sweep_byte_pos(pos_ms, line_end);
+                            let sweep_x = if self.exp_sweep_line == Some(idx) {
+                                self.exp_sweep_x
+                            } else {
+                                let total_w = cached.layout.width.as_f32();
+                                let x0 = cached.layout.x_for_index(b0.min(cached.byte_len)).as_f32();
+                                let x1 = if b1 >= cached.byte_len {
+                                    total_w
+                                } else {
+                                    cached.layout.x_for_index(b1).as_f32()
+                                };
+                                x0 + (x1 - x0) * frac
+                            };
+                            let dim_color = t.ink_muted.opacity(if t.is_dark { 0.36 } else { 0.42 });
+                            let sung_color = if t.is_dark {
+                                lerp_hsla(t.ink, accent, 0.14)
+                            } else {
+                                t.ink
+                            };
+                            let peak_color = if t.is_dark {
+                                lerp_hsla(Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 }, accent, 0.30)
+                            } else {
+                                lerp_hsla(accent, t.ink, 0.22)
+                            };
+                            div()
+                                .id(("lyric-line", idx))
+                                .w_full()
+                                .h(s(30.0))
+                                .my(s(3.0))
+                                .px(s(12.0))
+                                .opacity(focus_alpha)
+                                .child(render_karaoke_line_canvas(
+                                    cached.layout.clone(),
+                                    cached.byte_len,
+                                    sweep_x,
+                                    crest * (0.90 + 0.10 * breathe),
+                                    0.0,
+                                    true,
+                                    24.0 * ui_scale,
+                                    dim_color,
+                                    sung_color,
+                                    peak_color,
+                                    accent,
+                                    glow,
+                                    ui_scale,
+                                    t.is_dark,
+                                    None,
+                                ))
+                        } else {
+                            let tokens = line.glow_tokens(pos_ms, line_end);
+                            render_glowing_lyric_line(
+                                idx,
+                                tokens,
+                                font_sz,
+                                lh,
+                                accent,
+                                glow,
+                                breathe,
+                                focus_alpha,
+                                ui_scale,
+                                t,
+                            )
+                        }
                     } else {
                         div()
                             .id(("lyric-line", idx))
@@ -4722,6 +5304,14 @@ impl IslandView {
     }
 }
 
+impl Drop for IslandView {
+    fn drop(&mut self) {
+        if let Some(tex) = self.cover_dyn_tex.take() {
+            tex.remove();
+        }
+    }
+}
+
 impl Render for IslandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = IslandTheme::resolve(&self.config.theme, window.appearance());
@@ -4729,7 +5319,12 @@ impl Render for IslandView {
         let still_animating = self.advance_springs(now);
         let pill_resizing = self.advance_pill_size(now);
         let music_animating = self.advance_music_motion(now, &t);
+        let music_playing_visible = self.music_active
+            && self.media_snap.status == PlaybackStatus::Playing
+            && (self.active_tab == IslandTab::Music || !self.target_expanded);
         let ui_scale = self.effective_ui_scale();
+        self.sync_rotated_cover(window);
+        self.sync_lyric_layouts(window, &t, now, ui_scale);
         let max_scale = self.effective_max_scale();
         let hwnd = dock::make_hwnd(self.hwnd_raw);
         let hwnd_dpi = dock::scale_factor_for(hwnd);
@@ -4745,15 +5340,10 @@ impl Render for IslandView {
             render_dpi,
             !still_animating && !pill_resizing && !self.resizing && self.resize_canvas_scale.is_none(),
         );
-        // Demand-driven VSync scheduling: silky smooth lyrics & vinyl spin strictly while Playing;
-        // 0 Hz when paused, on Quota tab, on idle Downloads, or hidden.
-        let active_music_playing = self.music_active
-            && self.active_tab == IslandTab::Music
-            && self.media_snap.status == PlaybackStatus::Playing
-            && (self.config.music_glow_enabled
-                || self.config.music_lyrics_enabled
-                || !self.target_expanded);
-        if still_animating || pill_resizing || !dpi_settled || music_animating || active_music_playing {
+        // Run native VSync request_animation_frame() during morph/resize/DPI settle,
+        // lyric transitions, and active visible music playback for liquid-smooth motion
+        // and full-refresh-rate continuous cover rotation.
+        if still_animating || pill_resizing || !dpi_settled || music_animating || music_playing_visible {
             window.request_animation_frame();
         }
 
@@ -4872,6 +5462,7 @@ impl Render for IslandView {
                 let delta = match event.delta {
                     ScrollDelta::Lines(pt) => (pt.y / 3.0).clamp(-2.0, 2.0) * 0.03,
                     ScrollDelta::Pixels(pt) => (pt.y.as_f32() * 0.0015).clamp(-0.08, 0.08),
+                    ScrollDelta::Pages(pt) => (pt.y * 0.08).clamp(-0.15, 0.15),
                 };
                 cx.stop_propagation();
                 view.apply_stepless_zoom_delta(delta, cx);
@@ -5576,8 +6167,10 @@ fn estimate_account_cell_width(
     24.0 + 7.0 + text_w
 }
 
-/// Renders a single lyric word/character span with pure glyph-shaped glow
+/// Renders a single lyric word/character span with lightweight pure glyph-shaped glow
 /// (zero background fill, zero rounded box, zero rectangular box shadow).
+/// Uses 1 text node when un-glowing, 3 nodes when glowing in the pill, and 5 in expanded card
+/// so DirectWrite text-layout cost stays low even at 120–144 Hz.
 #[allow(clippy::too_many_arguments)]
 fn render_glyph_glow_token(
     text: String,
@@ -5593,6 +6186,20 @@ fn render_glyph_glow_token(
     is_dark: bool,
 ) -> Div {
     let s = |v: f32| px(v * ui_scale);
+    if glow_strength <= 0.04 {
+        let mut plain = div()
+            .flex_shrink_0()
+            .text_size(s(font_sz))
+            .line_height(s(lh))
+            .font_weight(weight)
+            .text_color(text_color)
+            .whitespace_nowrap();
+        if lift_y.abs() > 0.01 {
+            plain = plain.relative().top(px(lift_y));
+        }
+        return plain.child(text);
+    }
+
     let mut wrap = div()
         .relative()
         .flex_shrink_0()
@@ -5604,47 +6211,35 @@ fn render_glyph_glow_token(
         wrap = wrap.top(px(lift_y));
     }
 
-    if glow_strength > 0.02 {
-        let inner_d = (if outer_halo { 0.95 } else { 0.80 }) * ui_scale;
-        let inner_a = (if is_dark { 0.30 } else { 0.13 }) * glow_strength;
-        let inner_col = accent.opacity(inner_a);
-        for (dx, dy) in [
-            (-inner_d, -inner_d),
-            (inner_d, -inner_d),
-            (-inner_d, inner_d),
-            (inner_d, inner_d),
-        ] {
+    let inner_d = (if outer_halo { 0.90 } else { 0.72 }) * ui_scale;
+    let inner_a = (if is_dark { 0.36 } else { 0.16 }) * glow_strength;
+    let inner_col = accent.opacity(inner_a);
+    for (dx, dy) in [(-inner_d, -inner_d), (inner_d, inner_d)] {
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .left(px(dx))
+                .top(px(dy))
+                .text_color(inner_col)
+                .whitespace_nowrap()
+                .child(text.clone()),
+        );
+    }
+
+    if outer_halo {
+        let outer_d = 1.95 * ui_scale;
+        let outer_a = (if is_dark { 0.18 } else { 0.07 }) * glow_strength;
+        let outer_col = accent.opacity(outer_a);
+        for (dx, dy) in [(-outer_d, 0.0), (outer_d, 0.0)] {
             wrap = wrap.child(
                 div()
                     .absolute()
                     .left(px(dx))
                     .top(px(dy))
-                    .text_color(inner_col)
+                    .text_color(outer_col)
                     .whitespace_nowrap()
                     .child(text.clone()),
             );
-        }
-
-        if outer_halo {
-            let outer_d = 2.05 * ui_scale;
-            let outer_a = (if is_dark { 0.14 } else { 0.055 }) * glow_strength;
-            let outer_col = accent.opacity(outer_a);
-            for (dx, dy) in [
-                (-outer_d, 0.0),
-                (outer_d, 0.0),
-                (0.0, -outer_d),
-                (0.0, outer_d),
-            ] {
-                wrap = wrap.child(
-                    div()
-                        .absolute()
-                        .left(px(dx))
-                        .top(px(dy))
-                        .text_color(outer_col)
-                        .whitespace_nowrap()
-                        .child(text.clone()),
-                );
-            }
         }
     }
 
@@ -5705,16 +6300,14 @@ fn render_glowing_lyric_line(
         .items_center()
         .justify_center();
 
+    // Keep stable per-token layout slots (zero dynamic merge/split) so characters
+    // never jitter horizontally by 0.5–1.5px from kerning shifts as the light wave sweeps past.
     for tok in tokens {
         let base_color = lerp_hsla(dim_color, sung_color, tok.lit);
-        let text_color = lerp_hsla(base_color, peak_color, tok.focus * 0.90);
-        let lift_y = -1.6 * tok.focus * ui_scale;
-        let glow_strength = if !glow {
-            0.0
-        } else if tok.focus > 0.04 {
+        let text_color = lerp_hsla(base_color, peak_color, tok.focus * 0.92);
+        let lift_y = -2.2 * tok.focus * ui_scale;
+        let glow_strength = if glow && tok.focus > 0.03 {
             tok.focus * (0.90 + 0.10 * breathe)
-        } else if tok.lit > 0.85 && t.is_dark {
-            0.26
         } else {
             0.0
         };
@@ -5726,7 +6319,7 @@ fn render_glowing_lyric_line(
             text_color,
             accent,
             glow_strength,
-            tok.focus > 0.04,
+            tok.focus > 0.25,
             lift_y,
             ui_scale,
             t.is_dark,
@@ -5735,68 +6328,139 @@ fn render_glowing_lyric_line(
     row
 }
 
-fn render_glowing_pill_lyric(
-    tokens: Vec<lyrics::GlowToken>,
+/// Paints a cached single-line `LineLayout` with pixel-smooth clipped karaoke sweep
+/// and lightweight leading-edge glyph glow (1 canvas element, zero per-frame relayout).
+#[allow(clippy::too_many_arguments)]
+fn render_karaoke_line_canvas(
+    layout: Arc<LineLayout>,
+    byte_len: usize,
+    sweep_x: f32,
+    crest: f32,
+    scroll_x: f32,
+    centered: bool,
+    line_h: f32,
+    dim_color: Hsla,
+    sung_color: Hsla,
+    peak_color: Hsla,
     accent: Hsla,
     glow: bool,
     ui_scale: f32,
-    t: &IslandTheme,
-) -> Div {
-    let dim_color = t.ink_muted.opacity(if t.is_dark { 0.42 } else { 0.46 });
-    let sung_color = t.ink;
-    let peak_color = if t.is_dark {
-        lerp_hsla(
-            Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 1.0,
-                a: 1.0,
-            },
-            accent,
-            0.32,
-        )
-    } else {
-        accent
-    };
+    is_dark: bool,
+    vp_measure: Option<Rc<Cell<f32>>>,
+) -> impl IntoElement {
+    let run_len = byte_len.min(u32::MAX as usize) as u32;
+    canvas(
+        |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut gpui_kit::App| bounds,
+        move |_bounds, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui_kit::App| {
+            if let Some(ref cell) = vp_measure {
+                cell.set(bounds.size.width.as_f32());
+            }
+            if run_len == 0 || bounds.size.width <= px(1.0) || bounds.size.height <= px(1.0) {
+                return;
+            }
+            let bl = bounds.origin.x.as_f32();
+            let br = bl + bounds.size.width.as_f32();
+            let bt = bounds.origin.y;
+            let bh = bounds.size.height;
+            let origin_x = if centered {
+                bounds.origin.x + (bounds.size.width - layout.width) * 0.5
+            } else {
+                bounds.origin.x - px(scroll_x)
+            };
+            let ox = origin_x.as_f32();
+            let origin_y = bounds.origin.y + (bounds.size.height - px(line_h)) * 0.5;
+            let origin = point(origin_x, origin_y);
+            let lh = px(line_h);
 
-    let mut row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .whitespace_nowrap();
-    for tok in tokens {
-        let color = lerp_hsla(
-            lerp_hsla(dim_color, sung_color, tok.lit),
-            peak_color,
-            tok.focus * 0.90,
-        );
-        let glow_strength = if glow && tok.focus > 0.06 {
-            tok.focus
-        } else if glow && tok.lit > 0.85 && t.is_dark {
-            0.20
-        } else {
-            0.0
-        };
-        row = row.child(render_glyph_glow_token(
-            tok.text,
-            11.0,
-            14.5,
-            FontWeight::SEMIBOLD,
-            color,
-            accent,
-            glow_strength,
-            false,
-            0.0,
-            ui_scale,
-            t.is_dark,
-        ));
-    }
-    row
+            let clip_x = |left: f32, right: f32| -> Option<Bounds<Pixels>> {
+                let l = left.max(bl);
+                let r = right.min(br);
+                if r - l > 0.5 {
+                    Some(Bounds::new(point(px(l), bt), gpui_kit::size(px(r - l), bh)))
+                } else {
+                    None
+                }
+            };
+
+            let make_runs = |color: Hsla| -> [DecorationRun; 1] {
+                [DecorationRun {
+                    len: run_len,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+
+            // Pass 1: base unplayed text.
+            let base_runs = make_runs(dim_color);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let _ = layout.paint(origin, lh, TextAlign::Left, None, &base_runs, window, cx);
+            });
+
+            // Pass 2: soft leading-edge glyph glow crest.
+            if glow && crest > 0.02 {
+                if let Some(crest_bounds) = clip_x(
+                    ox + sweep_x - 24.0 * ui_scale,
+                    ox + sweep_x + 8.0 * ui_scale,
+                ) {
+                    let d = 0.75 * ui_scale;
+                    let glow_alpha = (if is_dark { 0.34 } else { 0.16 }) * crest;
+                    let glow_runs = make_runs(accent.opacity(glow_alpha));
+                    window.with_content_mask(Some(ContentMask { bounds: crest_bounds }), |window| {
+                        let _ = layout.paint(
+                            point(origin.x - px(d), origin.y - px(d)),
+                            lh,
+                            TextAlign::Left,
+                            None,
+                            &glow_runs,
+                            window,
+                            cx,
+                        );
+                        let _ = layout.paint(
+                            point(origin.x + px(d), origin.y + px(d)),
+                            lh,
+                            TextAlign::Left,
+                            None,
+                            &glow_runs,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            }
+
+            // Pass 3: sung bright text up to exact pixel `sweep_x`.
+            if let Some(sung_bounds) = clip_x(bl, ox + sweep_x) {
+                let sung_runs = make_runs(sung_color);
+                window.with_content_mask(Some(ContentMask { bounds: sung_bounds }), |window| {
+                    let _ = layout.paint(origin, lh, TextAlign::Left, None, &sung_runs, window, cx);
+                });
+            }
+
+            // Pass 4: luminous leading edge right behind the sweep cursor.
+            if crest > 0.02 {
+                if let Some(edge_bounds) = clip_x(ox + sweep_x - 16.0 * ui_scale, ox + sweep_x) {
+                    let edge_col = lerp_hsla(sung_color, peak_color, crest * 0.92);
+                    let edge_runs = make_runs(edge_col);
+                    window.with_content_mask(Some(ContentMask { bounds: edge_bounds }), |window| {
+                        let _ = layout.paint(origin, lh, TextAlign::Left, None, &edge_runs, window, cx);
+                    });
+                }
+            }
+        },
+    )
+    .size_full()
+}
+
+#[derive(Clone)]
+enum CoverArt {
+    Static(Arc<gpui_kit::Image>),
+    Dynamic(DynamicTexture),
 }
 
 fn render_circular_cover_only(
-    cover: Option<Arc<gpui_kit::Image>>,
+    cover: Option<CoverArt>,
     cover_px: f32,
     icon_px: f32,
     is_playing: bool,
@@ -5816,16 +6480,34 @@ fn render_circular_cover_only(
         .items_center()
         .justify_center();
 
-    if let Some(image) = cover {
+    if let Some(art) = cover {
         // CRITICAL: GPUI `img()` uses its OWN `corner_radii` inside `paint_image()`;
         // parent `div().rounded_full().overflow_hidden()` does NOT clip images to circles.
-        frame = frame.child(
-            img(image)
-                .w(s(cover_px))
-                .h(s(cover_px))
-                .rounded_full()
-                .object_fit(ObjectFit::Cover),
-        );
+        // `DynamicTexture` carries a pre-masked anti-aliased circular BGRA alpha channel.
+        match art {
+            CoverArt::Static(image) => {
+                frame = frame.child(
+                    img(image)
+                        .w(s(cover_px))
+                        .h(s(cover_px))
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                );
+            }
+            CoverArt::Dynamic(tex) => {
+                frame = frame.child(
+                    canvas(
+                        |bounds: Bounds<Pixels>, _w: &mut Window, _cx: &mut gpui_kit::App| bounds,
+                        move |_b, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut gpui_kit::App| {
+                            let _ = window.paint_dynamic_texture(bounds, tex);
+                        },
+                    )
+                    .w(s(cover_px))
+                    .h(s(cover_px))
+                    .flex_shrink_0(),
+                );
+            }
+        }
     } else {
         // Fallback disc SVG gently rotates (16s/turn) while playing.
         let angle = if is_playing {
@@ -5869,7 +6551,7 @@ fn render_circular_cover_only(
 
 #[allow(clippy::too_many_arguments)]
 fn render_circular_cover_with_ring(
-    cover: Option<Arc<gpui_kit::Image>>,
+    cover: Option<CoverArt>,
     ring_px: f32,
     cover_px: f32,
     stroke_px: f32,
@@ -5892,7 +6574,7 @@ fn render_circular_cover_with_ring(
     };
 
     let mut inner = render_circular_cover_only(cover, cover_px, icon_px, is_playing, pos_ms, ui_scale, t);
-    if glow {
+    if glow && show_aura_rings {
         let mut shadows = vec![BoxShadow {
             color: accent.opacity(if t.is_dark { 0.28 } else { 0.18 }),
             offset: point(px(0.0), if t.is_dark { px(0.0) } else { s(2.0) }),

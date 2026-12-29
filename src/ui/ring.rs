@@ -6,7 +6,17 @@ use gpui_kit::{
     canvas, point, px, App, Bounds, Hsla, IntoElement, LineCap, LineJoin, Path, PathBuilder,
     PathStyle, Pixels, StrokeOptions, Styled, Window,
 };
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    f32::consts::{FRAC_PI_2, PI, TAU},
+};
+
+type RingPathKey = (i32, i32, i32, i32, i32);
+
+thread_local! {
+    static RING_PATH_CACHE: RefCell<HashMap<RingPathKey, Path>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy)]
 pub struct DualRingSpec {
@@ -79,6 +89,18 @@ fn build_ring_path(cx: f32, cy: f32, r: f32, stroke: f32, fraction: f32) -> Opti
         return None;
     }
 
+    let key: RingPathKey = (
+        (cx * 4.0).round() as i32,
+        (cy * 4.0).round() as i32,
+        (r * 4.0).round() as i32,
+        (stroke * 4.0).round() as i32,
+        (f * 500.0).round() as i32,
+    );
+    if let Some(hit) = RING_PATH_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+
+    let f_q = (key.4 as f32 / 500.0).clamp(0.0, 1.0);
     let mut builder = PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(StrokeOptions {
         line_width: stroke,
         line_cap: LineCap::Round,
@@ -90,13 +112,13 @@ fn build_ring_path(cx: f32, cy: f32, r: f32, stroke: f32, fraction: f32) -> Opti
     let radii = point(px(r), px(r));
     let start = -FRAC_PI_2;
 
-    if f >= 0.995 {
+    if f_q >= 0.995 {
         builder.move_to(pt(start));
         builder.arc_to(radii, px(0.0), false, true, pt(FRAC_PI_2));
         builder.arc_to(radii, px(0.0), false, true, pt(start));
         builder.close();
     } else {
-        let sweep = f * TAU;
+        let sweep = f_q * TAU;
         builder.move_to(pt(start));
         if sweep <= PI {
             builder.arc_to(radii, px(0.0), false, true, pt(start + sweep));
@@ -107,7 +129,15 @@ fn build_ring_path(cx: f32, cy: f32, r: f32, stroke: f32, fraction: f32) -> Opti
         }
     }
 
-    builder.build().ok()
+    let path = builder.build().ok()?;
+    RING_PATH_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, path.clone());
+    });
+    Some(path)
 }
 
 /// Circular progress ring around album art with optional soft halo and comet bead.

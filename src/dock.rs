@@ -30,7 +30,7 @@ use windows::Win32::{
 
 /// Logical content dimensions (excluding transparent shadow padding).
 pub const PILL_H_W: f32 = 296.0;
-pub const PILL_H_MUSIC_W: f32 = 328.0;
+pub const PILL_H_MUSIC_W: f32 = 348.0;
 pub const PILL_H_DOWNLOAD_W: f32 = 316.0;
 pub const PILL_H_H: f32 = 44.0;
 pub const PILL_V_W: f32 = 88.0;

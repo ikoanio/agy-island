@@ -56,13 +56,130 @@ impl TrackKey {
     }
 }
 
-/// Shared list of pre-rotated circular cover frames for pill vinyl spin.
-pub type CoverFrames = Arc<Vec<Arc<Image>>>;
+/// Tiny pre-cropped square RGBA base image for real-time arbitrary-angle circular rotation
+/// inside the collapsed pill (native VSync 60–144 FPS with ~20 KB RAM per track).
+#[derive(Clone)]
+pub struct CoverBase {
+    size: u32,
+    rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for CoverBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverBase")
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl CoverBase {
+    /// Rotate the base square cover to `angle_rad` with bilinear sampling and a
+    /// smooth anti-aliased circular alpha mask into a reusable BGRA buffer
+    /// (zero per-frame heap allocation; skips `sqrt()` for interior pixels).
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn render_rotated_into(&self, angle_rad: f32, out_bgra: &mut Vec<u8>) -> bool {
+        let size = self.size;
+        let expected = (size as usize).saturating_mul(size as usize).saturating_mul(4);
+        if size < 2 || self.rgba.len() < expected {
+            return false;
+        }
+        if out_bgra.len() != expected {
+            out_bgra.resize(expected, 0);
+        }
+        let src = &self.rgba;
+        let center = (size as f32 - 1.0) * 0.5;
+        let max_r = size as f32 * 0.5 - 0.8;
+        let inner_r = (max_r - 0.6).max(0.0);
+        let outer_r = max_r + 0.6;
+        let inner_r_sq = inner_r * inner_r;
+        let outer_r_sq = outer_r * outer_r;
+        let inv_aa = 1.0 / 1.2;
+        let (sin_a, cos_a) = (-angle_rad).sin_cos();
+        let max_coord = (size - 1) as f32;
+        let stride = (size * 4) as usize;
+
+        for y in 0..size {
+            let dy = y as f32 - center;
+            let dy_sq = dy * dy;
+            let row_dst = (y as usize) * stride;
+            if dy_sq >= outer_r_sq {
+                out_bgra[row_dst..row_dst + stride].fill(0);
+                continue;
+            }
+            for x in 0..size {
+                let dx = x as f32 - center;
+                let dist_sq = dx * dx + dy_sq;
+                let dst_idx = row_dst + (x as usize) * 4;
+                if dist_sq >= outer_r_sq {
+                    out_bgra[dst_idx..dst_idx + 4].fill(0);
+                    continue;
+                }
+                let u = dx * cos_a - dy * sin_a + center;
+                let v = dx * sin_a + dy * cos_a + center;
+                if u < 0.0 || v < 0.0 || u >= max_coord || v >= max_coord {
+                    out_bgra[dst_idx..dst_idx + 4].fill(0);
+                    continue;
+                }
+                let mask = if dist_sq <= inner_r_sq {
+                    1.0
+                } else {
+                    ((outer_r - dist_sq.sqrt()) * inv_aa).clamp(0.0, 1.0)
+                };
+                if mask <= 0.0 {
+                    out_bgra[dst_idx..dst_idx + 4].fill(0);
+                    continue;
+                }
+                let x0 = u as u32;
+                let y0 = v as u32;
+                let fx = u - x0 as f32;
+                let fy = v - y0 as f32;
+                let row0 = (y0 as usize) * stride;
+                let row1 = row0 + stride;
+                let i00 = row0 + (x0 as usize) * 4;
+                let i10 = i00 + 4;
+                let i01 = row1 + (x0 as usize) * 4;
+                let i11 = i01 + 4;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let r = src[i00] as f32 * w00
+                    + src[i10] as f32 * w10
+                    + src[i01] as f32 * w01
+                    + src[i11] as f32 * w11;
+                let g = src[i00 + 1] as f32 * w00
+                    + src[i10 + 1] as f32 * w10
+                    + src[i01 + 1] as f32 * w01
+                    + src[i11 + 1] as f32 * w11;
+                let b = src[i00 + 2] as f32 * w00
+                    + src[i10 + 2] as f32 * w10
+                    + src[i01 + 2] as f32 * w01
+                    + src[i11 + 2] as f32 * w11;
+                let a = src[i00 + 3] as f32 * w00
+                    + src[i10 + 3] as f32 * w10
+                    + src[i01 + 3] as f32 * w01
+                    + src[i11 + 3] as f32 * w11;
+
+                // `gpui_kit::DynamicTexture` / `RenderImage` expects BGRA byte order.
+                out_bgra[dst_idx] = b.round().clamp(0.0, 255.0) as u8;
+                out_bgra[dst_idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+                out_bgra[dst_idx + 2] = r.round().clamp(0.0, 255.0) as u8;
+                out_bgra[dst_idx + 3] = (a * mask).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        true
+    }
+}
 
 #[cfg(windows)]
-type ThumbResult = (Arc<Image>, Option<CoverFrames>, Option<MusicAccent>);
+type ThumbResult = (Arc<Image>, Option<Arc<CoverBase>>, Option<MusicAccent>);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MediaSnapshot {
     pub revision: u64,
     pub has_session: bool,
@@ -70,25 +187,54 @@ pub struct MediaSnapshot {
     pub track: Option<TrackKey>,
     pub source_label: String,
     pub cover: Option<Arc<Image>>,
-    /// Pre-rotated circular frames for smooth vinyl spin inside the collapsed pill.
-    pub cover_frames: Option<CoverFrames>,
+    /// Compact 56×56 square base for smooth real-time arbitrary-angle pill rotation.
+    pub cover_base: Option<Arc<CoverBase>>,
     pub cover_id: u64,
     pub accent: Option<MusicAccent>,
     pub position_ms: u64,
     pub duration_ms: u64,
     pub can_seek: bool,
+    /// Playback clock rate multiplier for smooth PLL drift convergence without rewinding.
+    pub clock_rate: f64,
     /// Monotonic instant corresponding to `position_ms` for smooth interpolation.
     pub captured_at: Option<Instant>,
+}
+
+impl Default for MediaSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            has_session: false,
+            status: PlaybackStatus::default(),
+            track: None,
+            source_label: String::new(),
+            cover: None,
+            cover_base: None,
+            cover_id: 0,
+            accent: None,
+            position_ms: 0,
+            duration_ms: 0,
+            can_seek: false,
+            clock_rate: 1.0,
+            captured_at: None,
+        }
+    }
 }
 
 impl MediaSnapshot {
     /// Returns the interpolated playback position in milliseconds at `now`.
     pub fn current_position_ms(&self, now: Instant) -> u64 {
         let base = if self.status == PlaybackStatus::Playing {
-            let elapsed = self
+            let elapsed_ms = self
                 .captured_at
-                .map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
-            self.position_ms.saturating_add(elapsed)
+                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64() * 1000.0);
+            let rate = if self.clock_rate.is_finite() && self.clock_rate > 0.1 {
+                self.clock_rate
+            } else {
+                1.0
+            };
+            self.position_ms
+                .saturating_add((elapsed_ms * rate).round() as u64)
         } else {
             self.position_ms
         };
@@ -96,6 +242,174 @@ impl MediaSnapshot {
             base.min(self.duration_ms)
         } else {
             base
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TimelineDecision {
+    use_pos: u64,
+    next_rate: f64,
+    should_emit: bool,
+    record_raw: bool,
+    zero_drop_streak: u8,
+    behind_streak: u8,
+    back_seek_streak: u8,
+}
+
+/// Guards against stale WinRT `LastUpdatedTime` when resuming from pause or auto-advancing tracks.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn compute_effective_position_ms(
+    status: PlaybackStatus,
+    raw_base_pos: u64,
+    raw_age: u64,
+    duration_ms: u64,
+    resumed_from_pause: bool,
+    track_changed: bool,
+    last_has_session: bool,
+    last_raw_pos_ms: u64,
+    last_raw_updated_100ns: i64,
+    raw_updated_100ns: i64,
+    last_pos_ms: u64,
+) -> u64 {
+    let ignore_age = status != PlaybackStatus::Playing
+        || (resumed_from_pause
+            && (raw_updated_100ns == last_raw_updated_100ns || raw_age > 2_500))
+        || (last_has_session && track_changed && raw_base_pos == 0 && raw_age > 5_000);
+    let eff_age = if ignore_age { 0 } else { raw_age };
+    let mut adj = raw_base_pos.saturating_add(eff_age);
+    if resumed_from_pause
+        && eff_age == 0
+        && raw_base_pos == last_raw_pos_ms
+        && last_pos_ms >= raw_base_pos
+        && last_pos_ms < raw_base_pos.saturating_add(1_200)
+    {
+        adj = last_pos_ms;
+    }
+    if duration_ms > 0 {
+        adj.min(duration_ms)
+    } else {
+        adj
+    }
+}
+
+/// Monotonic PLL stabilizer for steady playback: absorbs Apple Music's 1-second SMTC
+/// quantization without ever rewinding `use_pos` on minor/moderate negative diffs.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn stabilize_steady_timeline(
+    predicted_ms: u64,
+    position_ms: u64,
+    raw_base_pos: u64,
+    last_raw_pos_ms: u64,
+    raw_unchanged: bool,
+    is_apple_music: bool,
+    last_clock_rate: f64,
+    zero_drop_streak: u8,
+    behind_streak: u8,
+    back_seek_streak: u8,
+) -> TimelineDecision {
+    let bogus_zero_drop = is_apple_music && predicted_ms > 5_000 && position_ms == 0;
+    let next_zero_streak = if bogus_zero_drop {
+        zero_drop_streak.saturating_add(1)
+    } else {
+        0
+    };
+    let ignore_sample =
+        (is_apple_music && raw_unchanged) || (bogus_zero_drop && next_zero_streak < 2);
+    if ignore_sample {
+        return TimelineDecision {
+            use_pos: predicted_ms,
+            next_rate: last_clock_rate,
+            should_emit: false,
+            record_raw: false,
+            zero_drop_streak: next_zero_streak,
+            behind_streak,
+            back_seek_streak,
+        };
+    }
+
+    let signed_diff = position_ms as i64 - predicted_ms as i64;
+    if signed_diff >= 2_500 {
+        // Genuine forward seek.
+        TimelineDecision {
+            use_pos: position_ms,
+            next_rate: 1.0,
+            should_emit: true,
+            record_raw: true,
+            zero_drop_streak: 0,
+            behind_streak: 0,
+            back_seek_streak: 0,
+        }
+    } else if signed_diff <= -2_500 {
+        // Possible backward seek: require raw base drop OR 2 distinct ticks.
+        let next_back = if raw_unchanged {
+            back_seek_streak
+        } else {
+            back_seek_streak.saturating_add(1)
+        };
+        if raw_base_pos < last_raw_pos_ms || next_back >= 2 {
+            TimelineDecision {
+                use_pos: position_ms,
+                next_rate: 1.0,
+                should_emit: true,
+                record_raw: true,
+                zero_drop_streak: 0,
+                behind_streak: 0,
+                back_seek_streak: 0,
+            }
+        } else {
+            TimelineDecision {
+                use_pos: predicted_ms,
+                next_rate: last_clock_rate,
+                should_emit: false,
+                record_raw: false,
+                zero_drop_streak: 0,
+                behind_streak: 0,
+                back_seek_streak: next_back,
+            }
+        }
+    } else if signed_diff >= 250 {
+        // Moderate forward drift: smoothly speed up without jumping.
+        let next_rate = (1.0 + signed_diff as f64 / 4_000.0).clamp(1.06, 1.25);
+        TimelineDecision {
+            use_pos: predicted_ms,
+            next_rate,
+            should_emit: (next_rate - last_clock_rate).abs() > 0.02,
+            record_raw: true,
+            zero_drop_streak: 0,
+            behind_streak: 0,
+            back_seek_streak: 0,
+        }
+    } else if signed_diff > -1_100 {
+        // Apple Music 1s integer quantization window & normal jitter: hold steady at 1.0x.
+        TimelineDecision {
+            use_pos: predicted_ms,
+            next_rate: 1.0,
+            should_emit: (last_clock_rate - 1.0).abs() > 0.01,
+            record_raw: true,
+            zero_drop_streak: 0,
+            behind_streak: 0,
+            back_seek_streak: 0,
+        }
+    } else {
+        // Moderate backward drift (-2500 < signed_diff <= -1100): never rewind `use_pos`.
+        let next_behind = if raw_unchanged {
+            behind_streak
+        } else {
+            behind_streak.saturating_add(1)
+        };
+        let next_rate = if next_behind >= 2 { 0.85 } else { 1.0 };
+        TimelineDecision {
+            use_pos: predicted_ms,
+            next_rate,
+            should_emit: (last_clock_rate - next_rate).abs() > 0.01,
+            record_raw: true,
+            zero_drop_streak: 0,
+            behind_streak: next_behind,
+            back_seek_streak: 0,
         }
     }
 }
@@ -222,16 +536,18 @@ pub fn ms_to_ticks(ms: u64, start_ticks: i64) -> i64 {
 }
 
 /// Compute elapsed ms since a WinRT `DateTime::UniversalTime` (100 ns since 1601-01-01 UTC),
-/// clamped to `[0, 60_000]` so stale/bogus timestamps from buggy players never overshoot.
+/// clamped to `[0, 3_600_000]` so songs longer than 60s never reset back to 0 when a player
+/// updates `LastUpdatedTime` infrequently.
 pub fn winrt_age_ms(last_updated_100ns: i64, now_unix_ms: i64) -> u64 {
     const UNIX_EPOCH_IN_FILETIME_MS: i64 = 11_644_473_600_000;
+    const MAX_REASONABLE_AGE_MS: i64 = 3_600_000;
     if last_updated_100ns <= 0 {
         return 0;
     }
     let updated_ms = last_updated_100ns / 10_000;
     let now_filetime_ms = now_unix_ms.saturating_add(UNIX_EPOCH_IN_FILETIME_MS);
     let age = now_filetime_ms.saturating_sub(updated_ms);
-    if (0..=60_000).contains(&age) {
+    if (0..=MAX_REASONABLE_AGE_MS).contains(&age) {
         age as u64
     } else {
         0
@@ -241,8 +557,10 @@ pub fn winrt_age_ms(last_updated_100ns: i64, now_unix_ms: i64) -> u64 {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows::{
+        Foundation::{EventRegistrationToken, TypedEventHandler},
         Media::Control::{
             GlobalSystemMediaTransportControlsSession as Session,
             GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -316,8 +634,8 @@ mod win {
         reader.ReadBytes(&mut buf).ok()?;
         let fmt = sniff_image_format(&buf)?;
         let accent = extract_accent_from_encoded(&buf);
-        let frames = build_rotating_cover_frames(&buf).map(Arc::new);
-        Some((Arc::new(Image::from_bytes(fmt, buf)), frames, accent))
+        let base = build_cover_base(&buf).map(Arc::new);
+        Some((Arc::new(Image::from_bytes(fmt, buf)), base, accent))
     }
 
     fn handle_command(mgr: &SessionManager, cmd: MediaCommand) {
@@ -363,7 +681,7 @@ mod win {
         let mut manager: Option<SessionManager> = None;
         let mut last_track_id = String::new();
         let mut cached_cover: Option<Arc<Image>> = None;
-        let mut cached_frames: Option<Arc<Vec<Arc<Image>>>> = None;
+        let mut cached_base: Option<Arc<CoverBase>> = None;
         let mut cached_cover_id: u64 = 0;
         let mut cached_accent: Option<MusicAccent> = None;
         let mut last_cover_try = Instant::now() - COVER_RETRY_INTERVAL;
@@ -373,6 +691,17 @@ mod win {
         let mut last_pos_at: Option<Instant> = None;
         let mut last_dur_ms: u64 = 0;
         let mut last_has_session = false;
+        let mut last_raw_pos_ms: u64 = 0;
+        let mut last_raw_updated_100ns: i64 = 0;
+        let mut last_clock_rate: f64 = 1.0;
+        let mut zero_drop_streak: u8 = 0;
+        let mut behind_streak: u8 = 0;
+        let mut back_seek_streak: u8 = 0;
+        let mut subscribed_app = String::new();
+        let mut sub_timeline_tok: Option<EventRegistrationToken> = None;
+        let mut sub_playback_tok: Option<EventRegistrationToken> = None;
+        let mut sub_session: Option<Session> = None;
+        let event_dirty = Arc::new(AtomicBool::new(false));
 
         loop {
             if manager.is_none() {
@@ -381,11 +710,11 @@ mod win {
                     .and_then(|op| op.get().ok());
             }
 
-            let mut force_refresh = false;
+            let mut user_cmd_refresh = false;
             while let Ok(cmd) = cmd_rx.try_recv() {
                 if let Some(ref mgr) = manager {
                     handle_command(mgr, cmd);
-                    force_refresh = true;
+                    user_cmd_refresh = true;
                 }
             }
 
@@ -397,6 +726,7 @@ mod win {
 
             let mut next_snap: Option<MediaSnapshot> = None;
             let mut active_now = false;
+            let _event_triggered = event_dirty.swap(false, Ordering::AcqRel);
 
             if let Some(ref mgr) = manager {
                 if let Some(sess) = pick_best_session(mgr) {
@@ -414,6 +744,37 @@ mod win {
                         .SourceAppUserModelId()
                         .map(|s| s.to_string_lossy())
                         .unwrap_or_default();
+
+                    if source_app != subscribed_app {
+                        if let Some(old) = sub_session.take() {
+                            if let Some(tok) = sub_timeline_tok.take() {
+                                let _ = old.RemoveTimelinePropertiesChanged(tok);
+                            }
+                            if let Some(tok) = sub_playback_tok.take() {
+                                let _ = old.RemovePlaybackInfoChanged(tok);
+                            }
+                        }
+                        subscribed_app = source_app.clone();
+                        let flag_tl = event_dirty.clone();
+                        if let Ok(tok) = sess.TimelinePropertiesChanged(&TypedEventHandler::new(
+                            move |_, _| {
+                                flag_tl.store(true, Ordering::Release);
+                                Ok(())
+                            },
+                        )) {
+                            sub_timeline_tok = Some(tok);
+                        }
+                        let flag_pb = event_dirty.clone();
+                        if let Ok(tok) = sess.PlaybackInfoChanged(&TypedEventHandler::new(
+                            move |_, _| {
+                                flag_pb.store(true, Ordering::Release);
+                                Ok(())
+                            },
+                        )) {
+                            sub_playback_tok = Some(tok);
+                        }
+                        sub_session = Some(sess.clone());
+                    }
                     let props = sess
                         .TryGetMediaPropertiesAsync()
                         .ok()
@@ -446,10 +807,14 @@ mod win {
                         if track_changed {
                             last_track_id = track_id;
                             cached_cover = None;
-                            cached_frames = None;
+                            cached_base = None;
                             cached_cover_id = 0;
                             cached_accent = None;
                             last_pos_at = None;
+                            last_clock_rate = 1.0;
+                            zero_drop_streak = 0;
+                            behind_streak = 0;
+                            back_seek_streak = 0;
                             last_cover_try = Instant::now() - COVER_RETRY_INTERVAL;
                         }
 
@@ -458,58 +823,111 @@ mod win {
                         {
                             last_cover_try = Instant::now();
                             if let Some(ref p) = props {
-                                if let Some((img, frames, accent)) = read_thumbnail_image(p) {
+                                if let Some((img, base, accent)) = read_thumbnail_image(p) {
                                     cached_cover_id = img.id();
                                     cached_cover = Some(img);
-                                    cached_frames = frames;
+                                    cached_base = base;
                                     cached_accent = accent;
                                 }
                             }
                         }
 
-                        let (position_ms, duration_ms) = match sess.GetTimelineProperties() {
-                            Ok(tl) => {
-                                let start = tl.StartTime().map_or(0, |t| t.Duration);
-                                let end = tl.EndTime().map_or(0, |t| t.Duration);
-                                let pos = tl.Position().map_or(0, |t| t.Duration);
-                                let base_pos = ticks_to_ms(pos, start);
-                                let dur = ticks_to_ms(end, start);
-                                let age = if status == PlaybackStatus::Playing {
-                                    tl.LastUpdatedTime()
-                                        .map_or(0, |dt| winrt_age_ms(dt.UniversalTime, now_unix_ms()))
-                                } else {
-                                    0
-                                };
-                                let adj = base_pos.saturating_add(age);
-                                (if dur > 0 { adj.min(dur) } else { adj }, dur)
-                            }
-                            Err(_) => (0, 0),
-                        };
+                        let is_apple_music = source_app.to_ascii_lowercase().contains("applemusic");
+                        let resumed_from_pause = status == PlaybackStatus::Playing
+                            && last_status == PlaybackStatus::Paused
+                            && !track_changed;
+                        let (raw_base_pos, raw_updated_100ns, position_ms, duration_ms) =
+                            match sess.GetTimelineProperties() {
+                                Ok(tl) => {
+                                    let start = tl.StartTime().map_or(0, |t| t.Duration);
+                                    let end = tl.EndTime().map_or(0, |t| t.Duration);
+                                    let pos = tl.Position().map_or(0, |t| t.Duration);
+                                    let base_pos = ticks_to_ms(pos, start);
+                                    let dur = ticks_to_ms(end, start);
+                                    let updated_100ns = tl
+                                        .LastUpdatedTime()
+                                        .map_or(0, |dt| dt.UniversalTime);
+                                    let raw_age = if status == PlaybackStatus::Playing {
+                                        winrt_age_ms(updated_100ns, now_unix_ms())
+                                    } else {
+                                        0
+                                    };
+                                    let eff_pos = compute_effective_position_ms(
+                                        status,
+                                        base_pos,
+                                        raw_age,
+                                        dur,
+                                        resumed_from_pause,
+                                        track_changed,
+                                        last_has_session,
+                                        last_raw_pos_ms,
+                                        last_raw_updated_100ns,
+                                        updated_100ns,
+                                        last_pos_ms,
+                                    );
+                                    (base_pos, updated_100ns, eff_pos, dur)
+                                }
+                                Err(_) => (0, 0, 0, 0),
+                            };
 
-                        // Keep monotonic playback interpolation during normal playing;
-                        // only re-anchor when the player clock diverges noticeably (real seek/stall).
+                        // Monotonic PLL timeline stabilizer:
+                        // - WinRT `TimelinePropertiesChanged` never sets `user_cmd_refresh`, so
+                        //   quantized Apple Music heartbeats cannot force backward snaps.
+                        // - Absorbs 1s integer quantization without rewinding; uses gentle rate
+                        //   steering (`0.85x`..`1.25x`) for moderate drift and snaps on genuine seeks.
                         let now_inst = Instant::now();
-                        let predicted_ms = if status == PlaybackStatus::Playing
+                        let steady_play = status == PlaybackStatus::Playing
                             && last_status == PlaybackStatus::Playing
-                            && !track_changed
-                        {
+                            && !track_changed;
+                        let predicted_ms = if steady_play {
                             last_pos_at
                                 .map(|t| {
-                                    last_pos_ms.saturating_add(
-                                        now_inst.saturating_duration_since(t).as_millis() as u64,
-                                    )
+                                    let elapsed_ms =
+                                        now_inst.saturating_duration_since(t).as_secs_f64() * 1000.0;
+                                    last_pos_ms
+                                        .saturating_add((elapsed_ms * last_clock_rate).round() as u64)
                                 })
                                 .unwrap_or(position_ms)
                         } else {
                             position_ms
                         };
-                        let clock_drifted = position_ms.abs_diff(predicted_ms) >= 750;
-                        let changed = force_refresh
+                        let raw_unchanged = steady_play
+                            && raw_base_pos == last_raw_pos_ms
+                            && raw_updated_100ns == last_raw_updated_100ns;
+                        let decision = if steady_play && !user_cmd_refresh {
+                            stabilize_steady_timeline(
+                                predicted_ms,
+                                position_ms,
+                                raw_base_pos,
+                                last_raw_pos_ms,
+                                raw_unchanged,
+                                is_apple_music,
+                                last_clock_rate,
+                                zero_drop_streak,
+                                behind_streak,
+                                back_seek_streak,
+                            )
+                        } else {
+                            TimelineDecision {
+                                use_pos: position_ms,
+                                next_rate: 1.0,
+                                should_emit: true,
+                                record_raw: true,
+                                zero_drop_streak: 0,
+                                behind_streak: 0,
+                                back_seek_streak: 0,
+                            }
+                        };
+                        zero_drop_streak = decision.zero_drop_streak;
+                        behind_streak = decision.behind_streak;
+                        back_seek_streak = decision.back_seek_streak;
+
+                        let changed = user_cmd_refresh
                             || !last_has_session
                             || track_changed
                             || status != last_status
                             || duration_ms != last_dur_ms
-                            || clock_drifted
+                            || decision.should_emit
                             || (status != PlaybackStatus::Playing && position_ms != last_pos_ms)
                             || (cached_cover.is_some()
                                 && shared
@@ -518,19 +936,18 @@ mod win {
                                     .unwrap_or(false));
 
                         if changed {
-                            let use_pos = if status == PlaybackStatus::Playing
-                                && last_status == PlaybackStatus::Playing
-                                && !track_changed
-                                && !force_refresh
-                                && !clock_drifted
-                            {
-                                predicted_ms
+                            if decision.record_raw {
+                                last_raw_pos_ms = raw_base_pos;
+                                last_raw_updated_100ns = raw_updated_100ns;
+                            }
+                            last_clock_rate = if status == PlaybackStatus::Playing {
+                                decision.next_rate
                             } else {
-                                position_ms
+                                1.0
                             };
                             revision = revision.wrapping_add(1);
                             last_status = status;
-                            last_pos_ms = use_pos;
+                            last_pos_ms = decision.use_pos;
                             last_pos_at = Some(now_inst);
                             last_dur_ms = duration_ms;
                             last_has_session = true;
@@ -541,19 +958,20 @@ mod win {
                                 track: Some(track),
                                 source_label: friendly_source_label(&source_app),
                                 cover: cached_cover.clone(),
-                                cover_frames: cached_frames.clone(),
+                                cover_base: cached_base.clone(),
                                 cover_id: cached_cover_id,
                                 accent: cached_accent,
-                                position_ms: use_pos,
+                                position_ms: decision.use_pos,
                                 duration_ms,
                                 can_seek,
+                                clock_rate: last_clock_rate,
                                 captured_at: Some(now_inst),
                             });
                         }
                     } else if last_has_session {
                         last_track_id.clear();
                         cached_cover = None;
-                        cached_frames = None;
+                        cached_base = None;
                         cached_cover_id = 0;
                         cached_accent = None;
                         last_status = PlaybackStatus::Stopped;
@@ -561,6 +979,10 @@ mod win {
                         last_pos_ms = 0;
                         last_pos_at = None;
                         last_dur_ms = 0;
+                        last_clock_rate = 1.0;
+                        zero_drop_streak = 0;
+                        behind_streak = 0;
+                        back_seek_streak = 0;
                         revision = revision.wrapping_add(1);
                         next_snap = Some(MediaSnapshot {
                             revision,
@@ -570,7 +992,7 @@ mod win {
                 } else if last_has_session {
                     last_track_id.clear();
                     cached_cover = None;
-                    cached_frames = None;
+                    cached_base = None;
                     cached_cover_id = 0;
                     cached_accent = None;
                     last_status = PlaybackStatus::Stopped;
@@ -578,6 +1000,10 @@ mod win {
                     last_pos_ms = 0;
                     last_pos_at = None;
                     last_dur_ms = 0;
+                    last_clock_rate = 1.0;
+                    zero_drop_streak = 0;
+                    behind_streak = 0;
+                    back_seek_streak = 0;
                     revision = revision.wrapping_add(1);
                     next_snap = Some(MediaSnapshot {
                         revision,
@@ -605,17 +1031,11 @@ mod win {
     }
 }
 
-/// Pre-generate anti-aliased circular rotated PNG frames (96 frames, 3.75°/step, 64×64)
-/// for zero-overhead vinyl spin inside the collapsed pill.
+/// Decode and center-crop an encoded cover image into a compact 56×56 RGBA base
+/// for smooth real-time arbitrary-angle circular rotation at native display refresh rate.
 #[cfg(windows)]
-fn build_rotating_cover_frames(bytes: &[u8]) -> Option<Vec<Arc<Image>>> {
-    use image::{
-        codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder},
-        ColorType, ImageEncoder,
-    };
-
-    const SIZE: u32 = 64;
-    const FRAMES: usize = 96;
+fn build_cover_base(bytes: &[u8]) -> Option<CoverBase> {
+    const SIZE: u32 = 56;
 
     let decoded = image::load_from_memory(bytes).ok()?;
     let (dw, dh) = (decoded.width(), decoded.height());
@@ -626,80 +1046,10 @@ fn build_rotating_cover_frames(bytes: &[u8]) -> Option<Vec<Arc<Image>>> {
     let base = cropped
         .resize_exact(SIZE, SIZE, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    let src = base.as_raw();
-
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let max_r = SIZE as f32 * 0.5 - 0.8;
-    let mut frames = Vec::with_capacity(FRAMES);
-
-    for f in 0..FRAMES {
-        let angle = -(f as f32) * std::f32::consts::TAU / (FRAMES as f32);
-        let (sin_a, cos_a) = angle.sin_cos();
-        let mut out = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-        for y in 0..SIZE {
-            let dy = y as f32 - center;
-            for x in 0..SIZE {
-                let dx = x as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > max_r + 1.0 {
-                    continue;
-                }
-                let mask = ((max_r + 0.6 - dist) / 1.2).clamp(0.0, 1.0);
-                if mask <= 0.0 {
-                    continue;
-                }
-                let u = dx * cos_a - dy * sin_a + center;
-                let v = dx * sin_a + dy * cos_a + center;
-                if u < 0.0 || v < 0.0 || u >= (SIZE - 1) as f32 || v >= (SIZE - 1) as f32 {
-                    continue;
-                }
-                let x0 = u.floor() as u32;
-                let y0 = v.floor() as u32;
-                let fx = u - x0 as f32;
-                let fy = v - y0 as f32;
-
-                let sample = |px_x: u32, px_y: u32| -> [f32; 4] {
-                    let idx = ((px_y * SIZE + px_x) * 4) as usize;
-                    [
-                        src[idx] as f32,
-                        src[idx + 1] as f32,
-                        src[idx + 2] as f32,
-                        src[idx + 3] as f32,
-                    ]
-                };
-                let p00 = sample(x0, y0);
-                let p10 = sample(x0 + 1, y0);
-                let p01 = sample(x0, y0 + 1);
-                let p11 = sample(x0 + 1, y0 + 1);
-
-                let dst_idx = ((y * SIZE + x) * 4) as usize;
-                for c in 0..4 {
-                    let top = p00[c] + (p10[c] - p00[c]) * fx;
-                    let bot = p01[c] + (p11[c] - p01[c]) * fx;
-                    let val = top + (bot - top) * fy;
-                    out[dst_idx + c] = if c == 3 {
-                        (val * mask).round().clamp(0.0, 255.0) as u8
-                    } else {
-                        val.round().clamp(0.0, 255.0) as u8
-                    };
-                }
-            }
-        }
-
-        let mut encoded = Vec::with_capacity(6_144);
-        let enc =
-            PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, PngFilter::NoFilter);
-        if enc.write_image(&out, SIZE, SIZE, ColorType::Rgba8.into()).is_ok() {
-            frames.push(Arc::new(Image::from_bytes(ImageFormat::Png, encoded)));
-        }
-    }
-
-    if frames.len() == FRAMES {
-        Some(frames)
-    } else {
-        None
-    }
+    Some(CoverBase {
+        size: SIZE,
+        rgba: base.into_raw(),
+    })
 }
 
 /// Decode and downsample an encoded cover image to 32×32 RGBA, then extract a restrained accent pair.
@@ -862,10 +1212,117 @@ mod tests {
         let filetime_ms = now_unix_ms + 11_644_473_600_000_i64;
         // 3 seconds ago.
         assert_eq!(winrt_age_ms((filetime_ms - 3_000) * 10_000, now_unix_ms), 3_000);
-        // Bogus 10 minutes ago -> clamped to 0.
-        assert_eq!(winrt_age_ms((filetime_ms - 600_000) * 10_000, now_unix_ms), 0);
+        // 3 minutes ago (songs > 60s must NOT reset back to 0).
+        assert_eq!(winrt_age_ms((filetime_ms - 180_000) * 10_000, now_unix_ms), 180_000);
+        // Bogus > 1 hour ago -> clamped to 0.
+        assert_eq!(winrt_age_ms((filetime_ms - 4_000_000) * 10_000, now_unix_ms), 0);
         // Future timestamp -> clamped to 0.
         assert_eq!(winrt_age_ms((filetime_ms + 5_000) * 10_000, now_unix_ms), 0);
+    }
+
+    #[test]
+    fn renders_rotated_cover_into_reusable_bgra_buffer() {
+        let sz = 16_u32;
+        let base = CoverBase {
+            size: sz,
+            rgba: [220_u8, 120, 40, 255].repeat((sz * sz) as usize),
+        };
+        let mut buf = Vec::new();
+        assert!(base.render_rotated_into(0.0, &mut buf));
+        let ptr0 = buf.as_ptr();
+        assert_eq!(buf.len(), (sz * sz * 4) as usize);
+        // Corner pixel must be transparent.
+        assert_eq!(buf[3], 0);
+        // Center pixel must be opaque and BGRA-ordered (b=40, g=120, r=220).
+        let center_idx = (((sz / 2) * sz + (sz / 2)) * 4) as usize;
+        assert_eq!(buf[center_idx], 40);
+        assert_eq!(buf[center_idx + 1], 120);
+        assert_eq!(buf[center_idx + 2], 220);
+        assert_eq!(buf[center_idx + 3], 255);
+        // Second render must reuse exact buffer allocation.
+        assert!(base.render_rotated_into(1.23, &mut buf));
+        assert_eq!(buf.as_ptr(), ptr0);
+    }
+
+    #[test]
+    fn stabilizer_prevents_apple_music_rewind_and_handles_seeks() {
+        // 1. Quantized Apple Music heartbeat (predicted=17880ms, reported=17000ms) never rewinds.
+        let d_quant = stabilize_steady_timeline(
+            17_880, 17_000, 17_000, 16_000, false, true, 1.0, 0, 0, 0,
+        );
+        assert_eq!(d_quant.use_pos, 17_880);
+        assert!((d_quant.next_rate - 1.0).abs() < 1e-6);
+        assert!(!d_quant.should_emit);
+
+        // 2. Stale pause/resume (age=107_000ms) must NOT jump forward by +107s or truncate to 85s.
+        let eff_resume = compute_effective_position_ms(
+            PlaybackStatus::Playing,
+            85_000,
+            107_000,
+            217_000,
+            true,
+            false,
+            true,
+            85_000,
+            100,
+            100,
+            85_600,
+        );
+        assert_eq!(eff_resume, 85_600);
+
+        // 3. Auto-advance track with stale LastUpdatedTime starts at 0ms.
+        let eff_track = compute_effective_position_ms(
+            PlaybackStatus::Playing,
+            0,
+            50_000,
+            200_000,
+            false,
+            true,
+            true,
+            190_000,
+            100,
+            100,
+            190_000,
+        );
+        assert_eq!(eff_track, 0);
+
+        // 4. Genuine backward seek (-15_000ms with lower raw_base_pos) snaps cleanly.
+        let d_back = stabilize_steady_timeline(
+            60_000, 45_000, 45_000, 59_000, false, true, 1.0, 0, 0, 0,
+        );
+        assert_eq!(d_back.use_pos, 45_000);
+        assert!(d_back.should_emit);
+        assert!((d_back.next_rate - 1.0).abs() < 1e-6);
+
+        // 5. Genuine forward seek (+15_000ms) snaps cleanly.
+        let d_fwd = stabilize_steady_timeline(
+            60_000, 75_000, 75_000, 59_000, false, true, 1.0, 0, 0, 0,
+        );
+        assert_eq!(d_fwd.use_pos, 75_000);
+        assert!(d_fwd.should_emit);
+
+        // 6. Moderate forward drift (+700ms) steers rate > 1.0 without jumping.
+        let d_catch = stabilize_steady_timeline(
+            30_000, 30_700, 30_000, 29_000, false, true, 1.0, 0, 0, 0,
+        );
+        assert_eq!(d_catch.use_pos, 30_000);
+        assert!(d_catch.next_rate > 1.06 && d_catch.next_rate <= 1.25);
+        assert!(d_catch.should_emit);
+
+        // 7. Persistent moderate backward drift (-1500ms x 2 distinct ticks) slows to 0.85x, NEVER rewinds.
+        let d_b1 = stabilize_steady_timeline(
+            30_000, 28_500, 28_000, 29_000, false, true, 1.0, 0, 0, 0,
+        );
+        assert_eq!(d_b1.use_pos, 30_000);
+        assert!((d_b1.next_rate - 1.0).abs() < 1e-6);
+        assert_eq!(d_b1.behind_streak, 1);
+
+        let d_b2 = stabilize_steady_timeline(
+            30_250, 28_750, 28_500, 28_000, false, true, 1.0, 0, d_b1.behind_streak, 0,
+        );
+        assert_eq!(d_b2.use_pos, 30_250);
+        assert!((d_b2.next_rate - 0.85).abs() < 1e-6);
+        assert!(d_b2.should_emit);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use crate::quota::{atomic_write, UsageDisplay};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -117,6 +118,9 @@ pub struct AppConfig {
     pub music_lyrics_enabled: bool,
     pub music_glow_enabled: bool,
     pub music_pause_hide_secs: u64,
+    pub music_lyric_offset_ms: i64,
+    pub music_track_offsets: BTreeMap<String, i64>,
+    pub music_lyrics_api_url: Option<String>,
     pub aria2_enabled: bool,
     pub aria2_rpc_url: String,
     pub aria2_rpc_secret: Option<String>,
@@ -151,6 +155,9 @@ impl Default for AppConfig {
             music_lyrics_enabled: true,
             music_glow_enabled: true,
             music_pause_hide_secs: 20,
+            music_lyric_offset_ms: 0,
+            music_track_offsets: BTreeMap::new(),
+            music_lyrics_api_url: None,
             aria2_enabled: true,
             aria2_rpc_url: "http://127.0.0.1:6800/jsonrpc".to_string(),
             aria2_rpc_secret: None,
@@ -167,6 +174,21 @@ impl AppConfig {
         self.poll_interval_secs = self.poll_interval_secs.clamp(30, 3600);
         self.timeout_secs = self.timeout_secs.clamp(5, 120);
         self.music_pause_hide_secs = self.music_pause_hide_secs.clamp(0, 600);
+        self.music_lyric_offset_ms = self.music_lyric_offset_ms.clamp(-5_000, 5_000);
+        for v in self.music_track_offsets.values_mut() {
+            *v = (*v).clamp(-5_000, 5_000);
+        }
+        while self.music_track_offsets.len() > 200 {
+            if let Some(first_key) = self.music_track_offsets.keys().next().cloned() {
+                self.music_track_offsets.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        self.music_lyrics_api_url = self
+            .music_lyrics_api_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.aria2_done_hide_secs = self.aria2_done_hide_secs.clamp(0, 60);
         if self.aria2_rpc_url.trim().is_empty() {
             self.aria2_rpc_url = "http://127.0.0.1:6800/jsonrpc".to_string();
