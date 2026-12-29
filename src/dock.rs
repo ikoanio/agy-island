@@ -29,10 +29,15 @@ use windows::Win32::{
 };
 
 /// Logical content dimensions (excluding transparent shadow padding).
-pub const PILL_H_W: f32 = 344.0;
+pub const PILL_H_W: f32 = 296.0;
+pub const PILL_H_MUSIC_W: f32 = 328.0;
+pub const PILL_H_DOWNLOAD_W: f32 = 316.0;
 pub const PILL_H_H: f32 = 44.0;
 pub const PILL_V_W: f32 = 88.0;
-pub const PILL_V_H: f32 = 176.0;
+pub const PILL_V_H: f32 = 160.0;
+pub const PILL_V_QUOTA_MUSIC_H: f32 = 188.0;
+pub const PILL_V_MUSIC_H: f32 = 156.0;
+pub const PILL_V_DOWNLOAD_H: f32 = 156.0;
 pub const EXPANDED_W: f32 = 428.0;
 pub const EXPANDED_H: f32 = 700.0;
 
@@ -136,12 +141,15 @@ pub fn pill_logical_size(edge: DockEdge, ui_scale: f32) -> (f32, f32, f32) {
     }
 }
 
-/// Compute the anchored window-relative logical sub-rect for the current
-/// horizontal (`p_w`) and vertical (`p_h`) morph progress in `[0.0, 1.0]`.
-/// `canvas_scale` may exceed `ui_scale` temporarily during live stepless resize
-/// so the HWND size stays constant until the gesture finishes.
-pub fn morph_subrect(
+/// Compute the anchored window-relative logical sub-rect using explicit
+/// base (`ui_scale = 1.0`) pill dimensions so pill width/height can adapt
+/// cleanly to active content (Quota vs Music vs Quota+Music).
+#[allow(clippy::too_many_arguments)]
+pub fn morph_subrect_with_pill(
     edge: DockEdge,
+    pill_base_w: f32,
+    pill_base_h: f32,
+    pill_base_r: f32,
     p_w: f32,
     p_h: f32,
     ui_scale: f32,
@@ -155,7 +163,9 @@ pub fn morph_subrect(
     let canvas_h = EXPANDED_H * cs;
     let exp_w = EXPANDED_W * us;
     let exp_h = EXPANDED_H * us;
-    let (pill_w, pill_h, pill_r) = pill_logical_size(edge, us);
+    let pill_w = pill_base_w.clamp(48.0, EXPANDED_W) * us;
+    let pill_h = pill_base_h.clamp(28.0, EXPANDED_H) * us;
+    let pill_r = pill_base_r.clamp(0.0, pill_base_w.min(pill_base_h) * 0.5) * us;
     let w = pill_w + (exp_w - pill_w) * pw;
     let h = pill_h + (exp_h - pill_h) * ph;
     let radius = pill_r + (20.0 * us - pill_r) * pw.max(ph);
@@ -168,6 +178,22 @@ pub fn morph_subrect(
     };
 
     SubRect { x, y, w, h, radius }
+}
+
+/// Compute the anchored window-relative logical sub-rect for the current
+/// horizontal (`p_w`) and vertical (`p_h`) morph progress in `[0.0, 1.0]`.
+/// `canvas_scale` may exceed `ui_scale` temporarily during live stepless resize
+/// so the HWND size stays constant until the gesture finishes.
+#[cfg(test)]
+pub fn morph_subrect(
+    edge: DockEdge,
+    p_w: f32,
+    p_h: f32,
+    ui_scale: f32,
+    canvas_scale: f32,
+) -> SubRect {
+    let (pill_w, pill_h, pill_r) = pill_logical_size(edge, 1.0);
+    morph_subrect_with_pill(edge, pill_w, pill_h, pill_r, p_w, p_h, ui_scale, canvas_scale)
 }
 
 /// Fixed logical window size `(EXPANDED_W * canvas_scale, EXPANDED_H * canvas_scale)`.
@@ -530,12 +556,14 @@ pub fn compute_rgn_params(sub: SubRect, edge: DockEdge, scale: f32) -> RgnParams
     let b_px = ((sub.y + sub.h) * s).round() as i32;
     let rad = (sub.radius * s).round() as i32;
     let ellipse = rad * 2;
+    // GDI CreateRoundRectRgn uses exclusive right/bottom coordinates [x1, x2) x [y1, y2),
+    // so (l, t, r_px, b_px) matches subrect pixels without a 1px overhang arc seam.
     match edge {
-        DockEdge::Top => (l, t - rad, r_px + 1, b_px + 1, ellipse),
-        DockEdge::Bottom => (l, t, r_px + 1, b_px + 1 + rad, ellipse),
-        DockEdge::Left => (l - rad, t, r_px + 1, b_px + 1, ellipse),
-        DockEdge::Right => (l, t, r_px + 1 + rad, b_px + 1, ellipse),
-        DockEdge::Free => (l, t, r_px + 1, b_px + 1, ellipse),
+        DockEdge::Top => (l, t - rad, r_px, b_px, ellipse),
+        DockEdge::Bottom => (l, t, r_px, b_px + rad, ellipse),
+        DockEdge::Left => (l - rad, t, r_px, b_px, ellipse),
+        DockEdge::Right => (l, t, r_px + rad, b_px, ellipse),
+        DockEdge::Free => (l, t, r_px, b_px, ellipse),
     }
 }
 

@@ -17,6 +17,8 @@ pub enum TrayAction {
     ToggleLocked,
     ToggleHoverExpand,
     ToggleHideFullscreen,
+    ToggleMusic,
+    ToggleAria2,
     ToggleUsageDisplay,
     ResetScale,
     ToggleAutostart,
@@ -29,6 +31,8 @@ pub struct AppTray {
     locked_item: CheckMenuItem,
     hover_item: CheckMenuItem,
     fullscreen_item: CheckMenuItem,
+    music_item: CheckMenuItem,
+    aria2_item: CheckMenuItem,
     display_item: MenuItem,
     scale_item: MenuItem,
     autostart_item: CheckMenuItem,
@@ -62,6 +66,20 @@ impl AppTray {
             cfg.hide_on_fullscreen,
             None,
         );
+        let music_item = CheckMenuItem::with_id(
+            "music",
+            "音乐灵动岛（播放时显示）",
+            true,
+            cfg.music_enabled,
+            None,
+        );
+        let aria2_item = CheckMenuItem::with_id(
+            "aria2",
+            "下载进度灵动岛（aria2c）",
+            true,
+            cfg.aria2_enabled,
+            None,
+        );
         let display_item = MenuItem::with_id(
             "display",
             display_label(cfg.usage_display),
@@ -83,6 +101,8 @@ impl AppTray {
             &locked_item,
             &hover_item,
             &fullscreen_item,
+            &music_item,
+            &aria2_item,
             &PredefinedMenuItem::separator(),
             &display_item,
             &scale_item,
@@ -110,6 +130,8 @@ impl AppTray {
             locked_item,
             hover_item,
             fullscreen_item,
+            music_item,
+            aria2_item,
             display_item,
             scale_item,
             autostart_item,
@@ -141,6 +163,8 @@ impl AppTray {
         self.locked_item.set_checked(cfg.locked);
         self.hover_item.set_checked(cfg.hover_expand);
         self.fullscreen_item.set_checked(cfg.hide_on_fullscreen);
+        self.music_item.set_checked(cfg.music_enabled);
+        self.aria2_item.set_checked(cfg.aria2_enabled);
         self.display_item.set_text(display_label(cfg.usage_display));
         self.scale_item.set_text(scale_label(cfg.ui_scale));
         self.autostart_item.set_checked(startup::enabled());
@@ -170,6 +194,8 @@ impl AppTray {
                 "locked" => actions.push(TrayAction::ToggleLocked),
                 "hover" => actions.push(TrayAction::ToggleHoverExpand),
                 "fullscreen" => actions.push(TrayAction::ToggleHideFullscreen),
+                "music" => actions.push(TrayAction::ToggleMusic),
+                "aria2" => actions.push(TrayAction::ToggleAria2),
                 "display" => actions.push(TrayAction::ToggleUsageDisplay),
                 "reset-scale" => actions.push(TrayAction::ResetScale),
                 "autostart" => actions.push(TrayAction::ToggleAutostart),

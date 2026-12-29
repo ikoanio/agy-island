@@ -113,6 +113,15 @@ pub struct AppConfig {
     pub locked: bool,
     pub hover_expand: bool,
     pub hide_on_fullscreen: bool,
+    pub music_enabled: bool,
+    pub music_lyrics_enabled: bool,
+    pub music_glow_enabled: bool,
+    pub music_pause_hide_secs: u64,
+    pub aria2_enabled: bool,
+    pub aria2_rpc_url: String,
+    pub aria2_rpc_secret: Option<String>,
+    pub aria2_conf_path: Option<String>,
+    pub aria2_done_hide_secs: u64,
     pub theme: String,
     pub ui_scale: f32,
 }
@@ -138,6 +147,15 @@ impl Default for AppConfig {
             locked: false,
             hover_expand: true,
             hide_on_fullscreen: true,
+            music_enabled: true,
+            music_lyrics_enabled: true,
+            music_glow_enabled: true,
+            music_pause_hide_secs: 20,
+            aria2_enabled: true,
+            aria2_rpc_url: "http://127.0.0.1:6800/jsonrpc".to_string(),
+            aria2_rpc_secret: None,
+            aria2_conf_path: None,
+            aria2_done_hide_secs: 6,
             theme: "dark".to_string(),
             ui_scale: 1.0,
         }
@@ -148,6 +166,21 @@ impl AppConfig {
     pub fn normalized(mut self) -> Self {
         self.poll_interval_secs = self.poll_interval_secs.clamp(30, 3600);
         self.timeout_secs = self.timeout_secs.clamp(5, 120);
+        self.music_pause_hide_secs = self.music_pause_hide_secs.clamp(0, 600);
+        self.aria2_done_hide_secs = self.aria2_done_hide_secs.clamp(0, 60);
+        if self.aria2_rpc_url.trim().is_empty() {
+            self.aria2_rpc_url = "http://127.0.0.1:6800/jsonrpc".to_string();
+        } else {
+            self.aria2_rpc_url = self.aria2_rpc_url.trim().to_string();
+        }
+        self.aria2_rpc_secret = self
+            .aria2_rpc_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.aria2_conf_path = self
+            .aria2_conf_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.edge_ratio = if self.edge_ratio.is_finite() {
             self.edge_ratio.clamp(0.0, 1.0)
         } else {

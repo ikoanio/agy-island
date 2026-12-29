@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod antigravity_cli;
+mod aria2;
 mod config;
 mod dock;
+mod lyrics;
+mod media;
 mod quota;
 mod startup;
 mod tokens;

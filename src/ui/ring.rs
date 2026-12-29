@@ -109,3 +109,82 @@ fn build_ring_path(cx: f32, cy: f32, r: f32, stroke: f32, fraction: f32) -> Opti
 
     builder.build().ok()
 }
+
+/// Circular progress ring around album art with optional soft halo and comet bead.
+#[derive(Clone, Copy)]
+pub struct CoverRingSpec {
+    pub size: f32,
+    pub stroke: f32,
+    pub progress: f32,
+    pub accent: Hsla,
+    pub track: Hsla,
+    pub show_bead: bool,
+    pub is_dark: bool,
+    pub show_glow: bool,
+}
+
+pub fn cover_progress_ring(spec: CoverRingSpec) -> impl IntoElement {
+    let size = spec.size;
+    canvas(
+        move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| bounds,
+        move |_bounds, bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            let diameter = w.min(h).max(12.0);
+            let cx = bounds.origin.x.as_f32() + w * 0.5;
+            let cy = bounds.origin.y.as_f32() + h * 0.5;
+            let stroke = spec.stroke.max(1.2);
+            let r = (diameter - stroke) * 0.5 - 0.5;
+
+            if let Some(track) = build_ring_path(cx, cy, r, stroke, 1.0) {
+                window.paint_path(track, spec.track);
+            }
+
+            let p = spec.progress.clamp(0.0, 1.0);
+            if p > 0.002 {
+                if spec.show_glow {
+                    let halo_stroke = stroke * 2.25;
+                    if let Some(halo) = build_ring_path(cx, cy, r, halo_stroke, p) {
+                        window.paint_path(
+                            halo,
+                            spec.accent.opacity(if spec.is_dark { 0.24 } else { 0.16 }),
+                        );
+                    }
+                }
+                if let Some(arc) = build_ring_path(cx, cy, r, stroke, p) {
+                    window.paint_path(arc, spec.accent);
+                }
+                if spec.show_bead {
+                    let angle = -FRAC_PI_2 + p * TAU;
+                    let bx = cx + r * angle.cos();
+                    let by = cy + r * angle.sin();
+                    if spec.show_glow {
+                        let outer_r = stroke * 2.0;
+                        if let Some(glow) = build_ring_path(bx, by, outer_r * 0.5, outer_r, 1.0) {
+                            window.paint_path(
+                                glow,
+                                spec.accent.opacity(if spec.is_dark { 0.36 } else { 0.28 }),
+                            );
+                        }
+                    }
+                    let core_r = stroke * 0.96;
+                    let core_color = if spec.is_dark {
+                        Hsla {
+                            h: 0.0,
+                            s: 0.0,
+                            l: 1.0,
+                            a: 0.98,
+                        }
+                    } else {
+                        spec.accent
+                    };
+                    if let Some(dot) = build_ring_path(bx, by, core_r * 0.5, core_r, 1.0) {
+                        window.paint_path(dot, core_color);
+                    }
+                }
+            }
+        },
+    )
+    .size(px(size))
+    .flex_shrink_0()
+}
